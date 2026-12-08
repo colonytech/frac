@@ -43,6 +43,12 @@ Usage (canonical command + thematic organ alias):
   frac restore [name]          akh              five fail-closed maat checks; Aufhebung uncompute to zero drift
   frac bench-metal [options]   ka               measure pass-h vital circulation & CIRCLE011 D_12 standing-wave residency
   frac verify [--receipt p]    maat             weigh the ib against the feather; write djehuty's record (FRAC-E2E-RECEIPT.json)
+  frac swarm [options]         khepri           two-speed Pure-Softspace IPR hybrid swarm (1000 N2 scouts + 50 N5 refine + control)
+  frac pack [options]          tjem             asymmetric in-RAM Softspace^2 pre-compressor (raw compact bitstream out, 0 B temp)
+  frac compositor [options]    horus            8x8 Hilbert N4 RGBA32F dirty-tile compositor (adaptive Scout/Master + XOR deltas)
+  frac video [options]         ra               fast 1080p Pure-Softspace orbital video renderer + 10k IPR look optimizer
+  frac demo [--runtime-dir d]  heka             run 4-pane Softspace^2 desktop showcase & emit live telemetry JSON
+  frac container [port]                         launch containerized read-only desktop portal (WebGPU + 0 B host disk)
   frac status                  sheut            vessel identity: 16^3 Hilbert lattice, 8 ren tiers, boundary cut, snapshots
   frac lexicon                 djehuty          display the frac theurgic, alchemical, idealist, mathematical & cymatic glossary
   frac omarchy <command...>                     bridge desktop/session commands onto reversible ba overlays
@@ -126,6 +132,29 @@ verify | maat)
   ensure_engine
   exec "$ENGINE" verify "$@"
   ;;
+swarm | khepri)
+  ensure_engine
+  exec "$ENGINE" swarm "$@"
+  ;;
+pack | tjem)
+  ensure_engine
+  exec "$ENGINE" pack "$@"
+  ;;
+compositor | horus)
+  ensure_engine
+  exec "$ENGINE" compositor "$@"
+  ;;
+video | ra)
+  ensure_engine
+  exec "$ENGINE" video "$@"
+  ;;
+demo | heka)
+  ensure_engine
+  exec "$ENGINE" demo "$@"
+  ;;
+container)
+  exec "$OMARCHY_PATH/frac/container/entrypoint.sh" "$@"
+  ;;
 lexicon | djehuty | organs)
   ensure_engine
   exec "$ENGINE" lexicon
@@ -140,7 +169,7 @@ status | sheut)
   if [[ -e /dev/softspace0 ]]; then
     kmod_loaded="true"
   fi
-  printf '{"distro":"frac","codename":"Ho Krater e Monas","lineage":"Aquarius-1.9.0-CIRCLE011","base":"omarchy","execution_mode":"native_host_bare_metal","gate_simulation":false,"cpu_emulation":false,"softspace_spec":"draft-lmtlssss-softspace-00","hilbert_lattice":"16x16x16","zeckendorf_4096":[2584,987,377,144,3,1],"elastic_potential_bytes":1000000000000000,"addressable_reference_label":"(1.000 x 10^15 B addressable)","merkle_tiers":[100,94,42,33,23,18,7,1],"bios_boot_stages":["SATURATE","PROVE","SETTLE"],"bios_stage_plates":["KHET.NU","MAAT.REN","IB.KA"],"kernel_device_present":%s,"saved_snapshots":%d,"snapshot_store":"%s"}\n' \
+  printf '{"distro":"frac","codename":"Ho Krater e Monas","lineage":"Aquarius-2.2.0-CIRCLE011","base":"omarchy","execution_mode":"native_host_bare_metal","gate_simulation":false,"cpu_emulation":false,"softspace_spec":"draft-lmtlssss-softspace-02","hilbert_lattice":"16x16x16","zeckendorf_4096":[2584,987,377,144,3,1],"elastic_potential_bytes":1000000000000000,"addressable_reference_label":"(1.000 x 10^15 B addressable)","merkle_tiers":[100,94,42,33,23,18,7,1],"bios_boot_stages":["SATURATE","PROVE","SETTLE"],"bios_stage_plates":["KHET.NU","MAAT.REN","IB.KA"],"kernel_device_present":%s,"saved_snapshots":%d,"snapshot_store":"%s"}\n' \
     "$kmod_loaded" "$snap_count" "$SNAP_STORE"
   ;;
 omarchy)

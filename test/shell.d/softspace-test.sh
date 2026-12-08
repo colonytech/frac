@@ -78,3 +78,85 @@ if "$ROOT/bin/frac" akh tampered >/dev/null 2>&1; then
 else
   pass "frac restore/akh rejects single-bit tampered snapshot fail-closed"
 fi
+
+# Softspace^2 v2.0 checks: frac pack, frac compositor, frac video, multi-branch frac llm, frac swarm smoke
+pack_json=$("$ROOT/bin/frac" pack)
+if [[ $pack_json == *'"ok":true'* && $pack_json == *'"sha256_exact":true'* && $pack_json == *'"disk_delta_bytes":0'* ]]; then
+  pass "frac pack/tjem runs asymmetric in-RAM Softspace^2 compression with SHA-256 parity and 0 B temp disk"
+else
+  fail "frac pack/tjem runs asymmetric in-RAM Softspace^2 compression with SHA-256 parity and 0 B temp disk" "$pack_json"
+fi
+
+comp_json=$("$ROOT/bin/frac" compositor --width 256 --height 144 --frames 12)
+if [[ $comp_json == *'"ok":true'* && $comp_json == *'"mac_errors":0'* && $comp_json == *'"disk_bytes_delta":0'* ]]; then
+  pass "frac compositor/horus runs 8x8 Hilbert N4 XOR dirty-tile streaming with 0 MAC errors and 0 B disk"
+else
+  fail "frac compositor/horus runs 8x8 Hilbert N4 XOR dirty-tile streaming with 0 MAC errors and 0 B disk" "$comp_json"
+fi
+
+vid_json=$("$ROOT/bin/frac" video --width 320 --height 180 --frames 6 --ipr-rounds 2000)
+if [[ $vid_json == *'"ok":true'* && $vid_json == *'"g1_closure_errors":0'* && $vid_json == *'"mac_errors":0'* && $vid_json == *'"disk_bytes_delta":0'* ]]; then
+  pass "frac video/ra executes Pure-Softspace IPR look optimizer and reversible G1 orbital render with 0 errors"
+else
+  fail "frac video/ra executes Pure-Softspace IPR look optimizer and reversible G1 orbital render with 0 errors" "$vid_json"
+fi
+
+llm_json=$("$ROOT/bin/frac" llm --json --steps 24 --branches 8)
+if [[ $llm_json == *'"ok": true'* && $llm_json == *'"ss2_branches_evaluated": 8'* && $llm_json == *'"merkle_incremental_parity": true'* && $llm_json == *'"kv_cache_bit_exact_restored": true'* ]]; then
+  pass "frac llm/nous executes K=8 Softspace^2 KV-cache branches with N2 skill switch and incremental Merkle parity"
+else
+  fail "frac llm/nous executes K=8 Softspace^2 KV-cache branches with N2 skill switch and incremental Merkle parity" "$llm_json"
+fi
+
+if "$ROOT/bin/frac" swarm --scouts 20 --refine 4 --seed 7 --save "$TMP_SNAP_DIR/smoke.n4ss" --quiet; then
+  pass "frac swarm/khepri passes two-speed Pure-Softspace IPR hybrid swarm smoke audit"
+else
+  fail "frac swarm/khepri passes two-speed Pure-Softspace IPR hybrid swarm smoke audit" "nonzero exit"
+fi
+
+# Verify LZ12 (mask=31) file pack/unpack SHA-256 parity and fail-closed corrupt unpack rejection
+"$ROOT/bin/frac" pack --in "$ROOT/frac/fixtures/frac_tiny_llm.bin" --out "$TMP_SNAP_DIR/model.fracpk" --mask 31 >/dev/null
+"$ROOT/bin/frac" pack --unpack --in "$TMP_SNAP_DIR/model.fracpk" --out "$TMP_SNAP_DIR/model.raw" >/dev/null
+if cmp -s "$ROOT/frac/fixtures/frac_tiny_llm.bin" "$TMP_SNAP_DIR/model.raw"; then
+  pass "frac pack/tjem LZ12 (4 KiB window) file round-trip matches bit-exact"
+else
+  fail "frac pack/tjem LZ12 (4 KiB window) file round-trip matches bit-exact" "cmp mismatch"
+fi
+
+cp "$TMP_SNAP_DIR/model.fracpk" "$TMP_SNAP_DIR/model_bad.fracpk"
+python3 -c '
+import sys
+p = sys.argv[1]
+b = bytearray(open(p, "rb").read())
+b[-16] ^= 0x01
+open(p, "wb").write(b)
+' "$TMP_SNAP_DIR/model_bad.fracpk"
+
+if "$ROOT/bin/frac" pack --unpack --in "$TMP_SNAP_DIR/model_bad.fracpk" --out "$TMP_SNAP_DIR/model_bad.raw" >/dev/null 2>&1; then
+  fail "frac pack/tjem rejects single-bit tampered archive fail-closed"
+else
+  pass "frac pack/tjem rejects single-bit tampered archive fail-closed"
+fi
+
+# Verify .n4ss policy load into frac pack and fail-closed rejection on 1-bit tamper
+pol_pack_json=$("$ROOT/bin/frac" pack --policy "$TMP_SNAP_DIR/smoke.n4ss")
+if [[ $pol_pack_json == *'"ok":true'* && $pol_pack_json == *'"sha256_exact":true'* ]]; then
+  pass "frac pack loads and verifies swarm-sealed .n4ss policy (SHA-256 + ARX MAC32 + N3a trit)"
+else
+  fail "frac pack loads and verifies swarm-sealed .n4ss policy (SHA-256 + ARX MAC32 + N3a trit)" "$pol_pack_json"
+fi
+
+cp "$TMP_SNAP_DIR/smoke.n4ss" "$TMP_SNAP_DIR/smoke_bad.n4ss"
+python3 -c '
+import sys
+p = sys.argv[1]
+b = bytearray(open(p, "rb").read())
+b[24] ^= 0x01
+open(p, "wb").write(b)
+' "$TMP_SNAP_DIR/smoke_bad.n4ss"
+
+if "$ROOT/bin/frac" pack --policy "$TMP_SNAP_DIR/smoke_bad.n4ss" >/dev/null 2>&1; then
+  fail "frac pack rejects single-bit tampered .n4ss policy fail-closed"
+else
+  pass "frac pack rejects single-bit tampered .n4ss policy fail-closed"
+fi

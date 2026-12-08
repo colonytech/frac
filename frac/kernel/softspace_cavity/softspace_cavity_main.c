@@ -30,6 +30,17 @@
 #include <crypto/hash.h>
 
 #include "softspace_cavity.h"
+#include "../../include/frac_merkle_canonical.h"
+
+#define SOFTSPACE_MERKLE_TOTAL_NODES 5463U
+
+static const size_t softspace_merkle_tier_lens[9] = {
+	4096U, 1024U, 256U, 64U, 16U, 4U, 1U, 1U, 1U
+};
+
+static const size_t softspace_merkle_tier_offs[9] = {
+	0U, 4096U, 5120U, 5376U, 5440U, 5456U, 5460U, 5461U, 5462U
+};
 
 struct softspace_sparse_page {
 	bool created_in_overlay;
@@ -56,6 +67,8 @@ struct softspace_dev {
 	u64 chain_height;
 	u64 interior_steps;
 	u64 boundary_erased_bits;
+	u8 (*merkle_nodes)[32];
+	bool merkle_built;
 	u8 merkle_root[32];
 	u8 httpc02_sync_root[32];
 	void __iomem *mmio_base;
@@ -81,63 +94,94 @@ static int softspace_sha256(struct softspace_dev *ss, const void *data, size_t l
 	return crypto_shash_digest(desc, data, len, out);
 }
 
+static void softspace_merkle_hash_leaf_locked(struct softspace_dev *ss, u16 ord, u8 out[32])
+{
+	u8 xyz[3];
+	u8 raw_sha[32];
+	u8 leaf_pre[FRAC_MERKLE_LEAF_PREIMAGE_CAP];
+	size_t leaf_len = 0U;
+
+	softspace_hilbert_ord_to_xyz(ord, xyz);
+	softspace_sha256(ss, ss->active_pages + (size_t)ord * SOFTSPACE_PAGE_BYTES,
+			 SOFTSPACE_PAGE_BYTES, raw_sha);
+	if (frac_merkle_format_leaf_preimage(ord, xyz, (u8)(ord % 12U),
+					     SOFTSPACE_PAGE_BYTES, raw_sha,
+					     leaf_pre, &leaf_len) == 0) {
+		softspace_sha256(ss, leaf_pre, leaf_len, out);
+	}
+}
+
+static void softspace_merkle_hash_tier_locked(struct softspace_dev *ss, u32 tier_label,
+					      const u8 *children_32, size_t cnt, u8 out[32])
+{
+	u8 tier_pre[FRAC_MERKLE_TIER_PREIMAGE_CAP];
+	size_t tier_len = 0U;
+
+	if (frac_merkle_format_tier_preimage(tier_label, children_32, cnt,
+					     tier_pre, &tier_len) == 0) {
+		softspace_sha256(ss, tier_pre, tier_len, out);
+	}
+}
+
 static void softspace_recompute_merkle_locked(struct softspace_dev *ss)
 {
-	static const u32 tier_labels[8] = { 100U, 94U, 42U, 33U, 23U, 18U, 7U, 1U };
-	static const char domain_prefix[17] = "jolt.creature.v2";
-	u8 (*cur)[32];
-	u8 (*nxt)[32];
-	size_t cur_n = SOFTSPACE_HILBERT_SITES;
 	size_t i, t;
 
-	cur = vzalloc(SOFTSPACE_HILBERT_SITES * 32U);
-	nxt = vzalloc((SOFTSPACE_HILBERT_SITES / 4U) * 32U);
-	if (!cur || !nxt) {
-		vfree(cur);
-		vfree(nxt);
+	if (!ss->merkle_nodes)
 		return;
-	}
 
-	for (i = 0; i < SOFTSPACE_HILBERT_SITES; ++i) {
-		SHASH_DESC_ON_STACK(desc, ss->sha256_tfm);
-		u8 xyz[3];
-		__le16 ord_le = cpu_to_le16((u16)i);
+	for (i = 0U; i < SOFTSPACE_HILBERT_SITES; ++i)
+		softspace_merkle_hash_leaf_locked(ss, (u16)i, ss->merkle_nodes[i]);
 
-		softspace_hilbert_ord_to_xyz((u16)i, xyz);
-		desc->tfm = ss->sha256_tfm;
-		crypto_shash_init(desc);
-		crypto_shash_update(desc, domain_prefix, sizeof(domain_prefix));
-		crypto_shash_update(desc, (const u8 *)&ord_le, sizeof(ord_le));
-		crypto_shash_update(desc, xyz, sizeof(xyz));
-		crypto_shash_finup(desc, ss->active_pages + i * SOFTSPACE_PAGE_BYTES,
-				   SOFTSPACE_PAGE_BYTES, cur[i]);
-	}
-
-	for (t = 0; t < 8U; ++t) {
-		size_t nxt_n = (cur_n + 3U) / 4U;
-		__le32 lbl = cpu_to_le32(tier_labels[t]);
+	for (t = 0U; t < FRAC_MERKLE_NUM_TIERS; ++t) {
+		size_t cur_n = softspace_merkle_tier_lens[t];
+		size_t nxt_n = softspace_merkle_tier_lens[t + 1U];
+		size_t cur_off = softspace_merkle_tier_offs[t];
+		size_t nxt_off = softspace_merkle_tier_offs[t + 1U];
+		u32 label = frac_merkle_tier_label(t);
 		size_t g;
 
-		if (nxt_n == 0U)
-			nxt_n = 1U;
-		for (g = 0; g < nxt_n; ++g) {
-			SHASH_DESC_ON_STACK(desc, ss->sha256_tfm);
+		for (g = 0U; g < nxt_n; ++g) {
 			size_t base = g * 4U;
 			size_t cnt = min_t(size_t, 4U, cur_n - base);
 
-			desc->tfm = ss->sha256_tfm;
-			crypto_shash_init(desc);
-			crypto_shash_update(desc, domain_prefix, sizeof(domain_prefix));
-			crypto_shash_update(desc, (const u8 *)&lbl, sizeof(lbl));
-			crypto_shash_finup(desc, (const u8 *)&cur[base], cnt * 32U, nxt[g]);
+			softspace_merkle_hash_tier_locked(ss, label,
+							  (const u8 *)&ss->merkle_nodes[cur_off + base],
+							  cnt, ss->merkle_nodes[nxt_off + g]);
 		}
-		memcpy(cur, nxt, nxt_n * 32U);
-		cur_n = nxt_n;
 	}
 
-	memcpy(ss->merkle_root, cur[0], 32U);
-	vfree(cur);
-	vfree(nxt);
+	memcpy(ss->merkle_root, ss->merkle_nodes[softspace_merkle_tier_offs[8]], 32U);
+	ss->merkle_built = true;
+}
+
+static void softspace_merkle_update_leaf_locked(struct softspace_dev *ss, u16 ord)
+{
+	size_t idx, t;
+
+	if (!ss->merkle_nodes || !ss->merkle_built || ord >= SOFTSPACE_HILBERT_SITES) {
+		softspace_recompute_merkle_locked(ss);
+		return;
+	}
+
+	softspace_merkle_hash_leaf_locked(ss, ord, ss->merkle_nodes[ord]);
+	idx = (size_t)ord;
+
+	for (t = 0U; t < FRAC_MERKLE_NUM_TIERS; ++t) {
+		size_t cur_n = softspace_merkle_tier_lens[t];
+		size_t cur_off = softspace_merkle_tier_offs[t];
+		size_t nxt_off = softspace_merkle_tier_offs[t + 1U];
+		size_t g = idx / 4U;
+		size_t base = g * 4U;
+		size_t cnt = min_t(size_t, 4U, cur_n - base);
+
+		softspace_merkle_hash_tier_locked(ss, frac_merkle_tier_label(t),
+						  (const u8 *)&ss->merkle_nodes[cur_off + base],
+						  cnt, ss->merkle_nodes[nxt_off + g]);
+		idx = g;
+	}
+
+	memcpy(ss->merkle_root, ss->merkle_nodes[softspace_merkle_tier_offs[8]], 32U);
 }
 
 static loff_t softspace_llseek(struct file *filp, loff_t offset, int whence)
@@ -315,11 +359,28 @@ static long softspace_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 	case SOFTSPACE_IOC_SEAL_CHECKPOINT: {
 		struct softspace_overlay_op op = { 0 };
 		struct softspace_sparse_page *sp;
-		unsigned long idx;
+		unsigned long idx, pg;
+		u32 changed_pages = 0U;
 
-		memcpy(g_ssdev->base_pages, g_ssdev->active_pages, SOFTSPACE_CAVITY_RAM_BYTES);
+		if (g_ssdev->merkle_built) {
+			for (pg = 0U; pg < SOFTSPACE_HILBERT_SITES; ++pg) {
+				size_t off = pg * SOFTSPACE_PAGE_BYTES;
+
+				if (memcmp(g_ssdev->base_pages + off,
+					   g_ssdev->active_pages + off,
+					   SOFTSPACE_PAGE_BYTES) != 0) {
+					memcpy(g_ssdev->base_pages + off,
+					       g_ssdev->active_pages + off,
+					       SOFTSPACE_PAGE_BYTES);
+					set_bit(pg, g_ssdev->dirty_bitmap);
+					changed_pages++;
+				}
+			}
+		} else {
+			memcpy(g_ssdev->base_pages, g_ssdev->active_pages, SOFTSPACE_CAVITY_RAM_BYTES);
+			changed_pages = SOFTSPACE_HILBERT_SITES;
+		}
 		memset(g_ssdev->xor_overlay, 0, SOFTSPACE_CAVITY_RAM_BYTES);
-		bitmap_zero(g_ssdev->dirty_bitmap, SOFTSPACE_HILBERT_SITES);
 		xa_for_each(&g_ssdev->sparse_pages, idx, sp) {
 			memcpy(sp->base, sp->active, SOFTSPACE_PAGE_BYTES);
 			memset(sp->xor_delta, 0, SOFTSPACE_PAGE_BYTES);
@@ -329,7 +390,14 @@ static long softspace_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		g_ssdev->sparse_dirty_count = 0;
 		g_ssdev->overlay_active = false;
 		g_ssdev->chain_height++;
-		softspace_recompute_merkle_locked(g_ssdev);
+		if (!g_ssdev->merkle_built || changed_pages > (SOFTSPACE_HILBERT_SITES / 2U)) {
+			softspace_recompute_merkle_locked(g_ssdev);
+		} else {
+			for_each_set_bit(pg, g_ssdev->dirty_bitmap, SOFTSPACE_HILBERT_SITES)
+				softspace_merkle_update_leaf_locked(g_ssdev, (u16)pg);
+		}
+		bitmap_zero(g_ssdev->dirty_bitmap, SOFTSPACE_HILBERT_SITES);
+		op.dirty_pages_affected = changed_pages;
 		softspace_sha256(g_ssdev, g_ssdev->merkle_root, 32U, g_ssdev->httpc02_sync_root);
 		memcpy(op.merkle_root, g_ssdev->merkle_root, 32U);
 		if (copy_to_user((void __user *)arg, &op, sizeof(op)))
@@ -362,6 +430,8 @@ static long softspace_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 
 			for (b = 0; b < SOFTSPACE_PAGE_BYTES; ++b)
 				g_ssdev->active_pages[off + b] ^= g_ssdev->xor_overlay[off + b];
+			if (g_ssdev->merkle_built)
+				softspace_merkle_update_leaf_locked(g_ssdev, (u16)pg);
 			op.dirty_pages_affected++;
 		}
 		bitmap_zero(g_ssdev->dirty_bitmap, SOFTSPACE_HILBERT_SITES);
@@ -390,7 +460,8 @@ static long softspace_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 			if (g_ssdev->active_pages[i] != g_ssdev->base_pages[i])
 				op.residual_byte_delta++;
 		}
-		softspace_recompute_merkle_locked(g_ssdev);
+		if (!g_ssdev->merkle_built || op.residual_byte_delta != 0ULL)
+			softspace_recompute_merkle_locked(g_ssdev);
 		memcpy(op.merkle_root, g_ssdev->merkle_root, 32U);
 		if (copy_to_user((void __user *)arg, &op, sizeof(op)))
 			ret = -EFAULT;
@@ -539,12 +610,14 @@ static int __init softspace_cavity_init(void)
 	g_ssdev->active_pages    = vmalloc_user(SOFTSPACE_CAVITY_RAM_BYTES);
 	g_ssdev->base_pages      = vzalloc(SOFTSPACE_CAVITY_RAM_BYTES);
 	g_ssdev->xor_overlay     = vzalloc(SOFTSPACE_CAVITY_RAM_BYTES);
+	g_ssdev->merkle_nodes    = vzalloc(SOFTSPACE_MERKLE_TOTAL_NODES * 32U);
 	g_ssdev->resident_bitmap = bitmap_zalloc(SOFTSPACE_HILBERT_SITES, GFP_KERNEL);
 	g_ssdev->dirty_bitmap    = bitmap_zalloc(SOFTSPACE_HILBERT_SITES, GFP_KERNEL);
 	g_ssdev->sha256_tfm      = crypto_alloc_shash("sha256", 0, 0);
 
 	if (!g_ssdev->active_pages || !g_ssdev->base_pages || !g_ssdev->xor_overlay ||
-	    !g_ssdev->resident_bitmap || !g_ssdev->dirty_bitmap || IS_ERR(g_ssdev->sha256_tfm)) {
+	    !g_ssdev->merkle_nodes || !g_ssdev->resident_bitmap || !g_ssdev->dirty_bitmap ||
+	    IS_ERR(g_ssdev->sha256_tfm)) {
 		err = -ENOMEM;
 		goto err_free;
 	}
@@ -579,6 +652,7 @@ err_free:
 		crypto_free_shash(g_ssdev->sha256_tfm);
 	bitmap_free(g_ssdev->dirty_bitmap);
 	bitmap_free(g_ssdev->resident_bitmap);
+	vfree(g_ssdev->merkle_nodes);
 	vfree(g_ssdev->xor_overlay);
 	vfree(g_ssdev->base_pages);
 	vfree(g_ssdev->active_pages);
@@ -610,6 +684,7 @@ static void __exit softspace_cavity_exit(void)
 	crypto_free_shash(g_ssdev->sha256_tfm);
 	bitmap_free(g_ssdev->dirty_bitmap);
 	bitmap_free(g_ssdev->resident_bitmap);
+	vfree(g_ssdev->merkle_nodes);
 	vfree(g_ssdev->xor_overlay);
 	vfree(g_ssdev->base_pages);
 	vfree(g_ssdev->active_pages);

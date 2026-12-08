@@ -11,6 +11,7 @@
 #include <sys/utsname.h>
 
 int main(int argc, char **argv) {
+    (void)argv;
     struct utsname u;
     memset(&u, 0, sizeof(u));
     uname(&u);

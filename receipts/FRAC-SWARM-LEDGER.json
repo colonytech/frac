@@ -1,0 +1,67 @@
+{
+  "system": "frac v2.1 Pure-Softspace2 Two-Speed IPR Hybrid Neon Swarm",
+  "version": "frac-softspace2-ipr-2.0",
+  "threads": 2,
+  "seed": 2026,
+  "linux_3stage_boot": {"passed": true, "mem_avail_mib": 7337.9, "stage1_blocks": 2048, "stage1_particles": 16384, "stage1_ms": 1.060, "hilbert_4096_ok": true, "hilbert_max_manhattan": 1, "zeckendorf_10e15_ok": true, "stage3_settled_blocks": 1024, "stage3_settled_gbps": 1.127},
+  "kernel_userspace_merkle_parity": {"ok": true, "full_build_parity": true, "incremental_parity": true, "tamper_detected": true, "mismatches": 0, "dirty_pages_tested": 8, "full_build_ms": 58.076, "incremental_ms": 0.175, "speedup_x": 331.71, "kernel_root": "e1a15a70af631fcac0830babce69e700611500f07408d687538f643b1cd4075b", "userspace_root": "e1a15a70af631fcac0830babce69e700611500f07408d687538f643b1cd4075b"},
+  "tier3_scout_phase": {"rounds": 1000, "wave_width": 16, "zero_copy_n2_readonly": true, "best_val_score": 18.8883, "finalists_promoted": 8, "time_s": 3.69},
+  "tier2_n5_refinement": {"rounds": 50, "val_score_initial": 19.0864, "val_score_final": 20.2575, "commits": 6, "unfolds": 44, "tentative_xor_commits": 50, "bit_exact_xor_unfolds": 44, "time_s": 7.42},
+  "matched_plain_control": {"scouts": 1000, "refine": 50, "val_score_final": 5.1928, "time_s": 5.65},
+  "zero_leak_test_eval": {
+    "test_scenes": 8,
+    "pure_softspace_os": {
+      "composite_score": 20.1587,
+      "policy": {"tile_px": 8, "dirty_thresh": 0.0032, "scout_motion": 1.000, "snap_group": 1, "ai_skill_keep": 0.120, "ai_ss2_branches": 12, "cmp_mask": 31, "cmp_chunk_kb": 4, "kv_branches": 2, "merkle_incremental": 1},
+      "W1_compositor": {"fps": 601.45, "psnr_db": 74.49, "bw_reduction_x": 4.35},
+      "W2_snapshots": {"snap_us": 28.36, "rollback_us": 0.56, "mem_reduction_x": 25.23, "bit_exact": true},
+      "W3_ai_assistant": {"switch_us": 0.33, "ram_reduction_x": 3.33, "snr_db": 69.36, "ss2_acc": 0.9492},
+      "W4_compressor": {"ratio_x": 4.016, "decode_mbs": 911.9, "sha256_exact": true},
+      "W5_ipc_sandbox": {"ipc_mbs": 142.4, "tamper_catch_rate": 1.0000, "root_clean": true},
+      "W6_hilbert_merkle_kv": {"merkle_us": 52.68, "kv_uncomp_us": 52.71, "kv_branch_gain": 0.0011, "tamper_catch_rate": 1.0000, "merkle_parity": true, "bit_exact": true}
+    },
+    "plain_non_softspace_control": {
+      "composite_score": 5.2653,
+      "policy": {"tile_px": 16, "dirty_thresh": 0.0361, "scout_motion": 0.702, "snap_group": 1, "ai_skill_keep": 0.419, "ai_ss2_branches": 10, "cmp_mask": 29, "cmp_chunk_kb": 16, "kv_branches": 2, "merkle_incremental": 1},
+      "W1_compositor": {"fps": 1750.73, "psnr_db": 99.00, "bw_reduction_x": 1.00},
+      "W2_snapshots": {"snap_us": 6.16, "rollback_us": 4.29, "mem_reduction_x": 1.00, "bit_exact": true},
+      "W3_ai_assistant": {"switch_us": 0.92, "ram_reduction_x": 1.00, "snr_db": 99.00, "ss2_acc": 0.1133},
+      "W4_compressor": {"ratio_x": 1.394, "decode_mbs": 2450.7, "sha256_exact": true},
+      "W5_ipc_sandbox": {"ipc_mbs": 28885.6, "tamper_catch_rate": 0.0000, "root_clean": false},
+      "W6_hilbert_merkle_kv": {"merkle_us": 1324.06, "kv_uncomp_us": 1291.93, "kv_branch_gain": 0.0000, "tamper_catch_rate": 1.0000, "merkle_parity": true, "bit_exact": true}
+    }
+  },
+  "gains_and_regressions": {
+    "composite_score_delta": 14.8934,
+    "W1_bw_reduction_gain_x": 4.35,
+    "W1_raw_fps_ratio_vs_memcpy": 0.3435,
+    "W2_snapshot_ram_gain_x": 25.23,
+    "W2_snapshot_latency_ratio_vs_memcpy": 4.6077,
+    "W3_multi_skill_ram_gain_x": 3.33,
+    "W3_ss2_accuracy_delta": 0.8359,
+    "W4_compression_ratio_gain_x": 2.882,
+    "W4_decode_speed_ratio_vs_rle_ctrl": 0.3721,
+    "W5_tamper_catch_delta": 1.0000,
+    "W5_raw_ipc_throughput_ratio_vs_memcpy": 0.0049,
+    "W6_merkle_commit_speedup_x": 25.14,
+    "W6_kv_uncompute_speedup_x": 24.51,
+    "W6_multi_branch_kv_gain_delta": 0.0011
+  },
+  "pure_softspace_audit": {
+    "sha256_kat_pass": true, "hilbert_4096_kat_pass": true, "zeckendorf_10e15_kat_pass": true,
+    "kernel_userspace_merkle_parity_pass": true, "linux_3stage_boot_pass": true, "incremental_merkle_parity_pass": true, "ephemeral_cose_key": true,
+    "io_audit_available": true, "external_disk_bytes_delta": 0,
+    "pass_h_mac_errors": 0, "tamper_attempts": 3061, "tamper_detected": 3061, "n3a_trit_verifications": 1056,
+    "rollback_memcmp_failures": 0, "max_restore_abs_err": 0,
+    "xor_history_commits": 6, "xor_history_bytes": 774, "history_unfold_to_mount_bit_exact": true, "policy_roundtrip_verified": true,
+    "policy_sha256": "d1b7a457b4e88b9a6abeb750b318654eb6030c4504e02907a980b2cb4d17f902", "policy_bytes": 168, "wall_time_s": 17.38
+  },
+  "honest_limits": [
+    "Regression (W1/W5 raw CPU throughput): plain unauthenticated raw memcpy is faster in raw FPS (W1) and raw IPC MB/s (W5) because N4 FWHT32 + keyed ARX MAC32 + 11-bit parity adds CPU codec work; Pure-Softspace wins on dirty-tile bandwidth reduction, snapshot/skill RAM density, 100% fail-closed tamper detection, incremental canonical Merkle sealing, and verified Softspace2 consensus.",
+    "Regression (W2 snapshot creation & W4 decode vs raw RLE): dirty-block N4 sealing takes longer than raw memcpy on snapshot creation (while rolling back faster and using >25x less RAM), and LZ12/LZ8/Delta+RLE trades slightly slower decode throughput than raw+RLE control for higher lossless compression ratio.",
+    "Archive discipline (W4): frac pack uses isolated N5 cavities strictly in RAM during transform search (raw|RLE|Delta+RLE|LZ8|LZ12) and emits raw compact FRACPK01 bytes on disk (never 2.31x Pass-H particles on disk).",
+    "Scale envelope (W1): compositor runs at 256x144 (12 frames/scene x 8 scenes) inside the 1,050-round swarm for CPU tractability; full 1080p video rendering is handled by frac compositor / frac video.",
+    "AI workload scope (W3): runs a 100% real 2-layer D=64 residual MLP trained online via SGD per skill with strictly observable algebraic verification (zero ground-truth peeking, zero synthetic proxies); full Llama-2 multi-branch KV-cache verification runs via frac llm.",
+    "Incremental Merkle envelope (W6): O(dirty * 8) incremental updates beat O(N) full rebuilds only when dirty_pages << total_pages (worst-case 100% dirty matches full rebuild); full 4,096-page kernel-vs-userspace canonical parity is verified separately."
+  ]
+}

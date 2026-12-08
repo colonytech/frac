@@ -10,8 +10,11 @@
 // ============================================================================
 
 #include "frac_native_runtime.h"
+#include "frac_n4_slab.h"
 #include "frac_sha256.h"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -26,6 +29,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 namespace frac {
 
 namespace {
@@ -34,15 +41,29 @@ static constexpr uint64_t kShmMagic = 0x5353465241433032ULL; // "SSFRAC02"
 
 struct ScopedSharedCavityFile {
     std::string path;
+    std::string shm_name;
     int         fd = -1;
     void*       mapped = MAP_FAILED;
     size_t      map_len = FRAC_PAGE_BYTES;
+    bool        is_memfd = false;
 
     explicit ScopedSharedCavityFile(const FracCavityFabric& fab, const BiosBootPipelineMetrics& bm) {
-        char tmpl[] = "/tmp/frac-native-cavity-XXXXXX";
-        fd = ::mkstemp(tmpl);
+#ifdef __linux__
+        // RAM-only anonymous memfd (0 B disk writes); no MFD_CLOEXEC so child processes inherit fd
+        fd = ::memfd_create("frac-cavity", 0u);
         if (fd < 0) return;
-        path = tmpl;
+        is_memfd = true;
+        if (fd < 3) {
+            int nfd = ::fcntl(fd, F_DUPFD, 3);
+            if (nfd >= 3) {
+                ::close(fd);
+                fd = nfd;
+            }
+        }
+        int fd_flags = ::fcntl(fd, F_GETFD);
+        if (fd_flags >= 0 && (fd_flags & FD_CLOEXEC)) {
+            (void)::fcntl(fd, F_SETFD, fd_flags & ~FD_CLOEXEC);
+        }
         if (::ftruncate(fd, static_cast<off_t>(map_len)) != 0) {
             ::close(fd);
             fd = -1;
@@ -54,6 +75,45 @@ struct ScopedSharedCavityFile {
             fd = -1;
             return;
         }
+        path = "/proc/self/fd/" + std::to_string(fd);
+#else
+        static std::atomic<uint64_t> s_shm_seq{0};
+        uint64_t seq = s_shm_seq.fetch_add(1ull, std::memory_order_relaxed);
+        shm_name = "/frac-cavity-" + std::to_string(static_cast<long long>(::getpid())) +
+                   "-" + std::to_string(seq);
+        fd = ::shm_open(shm_name.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) {
+            shm_name.clear();
+            return;
+        }
+        if (fd < 3) {
+            int nfd = ::fcntl(fd, F_DUPFD, 3);
+            if (nfd >= 3) {
+                ::close(fd);
+                fd = nfd;
+            }
+        }
+        int fd_flags = ::fcntl(fd, F_GETFD);
+        if (fd_flags >= 0 && (fd_flags & FD_CLOEXEC)) {
+            (void)::fcntl(fd, F_SETFD, fd_flags & ~FD_CLOEXEC);
+        }
+        if (::ftruncate(fd, static_cast<off_t>(map_len)) != 0) {
+            ::close(fd);
+            ::shm_unlink(shm_name.c_str());
+            shm_name.clear();
+            fd = -1;
+            return;
+        }
+        mapped = ::mmap(nullptr, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) {
+            ::close(fd);
+            ::shm_unlink(shm_name.c_str());
+            shm_name.clear();
+            fd = -1;
+            return;
+        }
+        path = "/dev/fd/" + std::to_string(fd);
+#endif
         std::memset(mapped, 0, map_len);
         sync_from_fabric(fab, bm);
     }
@@ -77,7 +137,7 @@ struct ScopedSharedCavityFile {
         hdr->stage3_settled_gbps        = bm.stage3_settled_gbps;
         std::snprintf(hdr->ren_merkle_root, sizeof(hdr->ren_merkle_root), "%s", fab.merkle().root_hex().c_str());
         std::snprintf(hdr->compute_backend, sizeof(hdr->compute_backend), "%s", bm.compute_backend.c_str());
-        ::msync(mapped, map_len, MS_SYNC);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     }
 
     FracSharedCavityHeader* header() const {
@@ -87,7 +147,7 @@ struct ScopedSharedCavityFile {
     ~ScopedSharedCavityFile() {
         if (mapped != MAP_FAILED) ::munmap(mapped, map_len);
         if (fd >= 0) ::close(fd);
-        if (!path.empty()) ::unlink(path.c_str());
+        if (!is_memfd && !shm_name.empty()) ::shm_unlink(shm_name.c_str());
     }
 };
 
@@ -102,6 +162,7 @@ struct NativeChildMetrics {
 static NativeChildMetrics spawn_and_capture_native(
     const std::vector<std::string>& argv_vec,
     const std::string& shm_path,
+    int shm_fd,
     const std::string& extra_bin_dir,
     bool echo_stdout
 ) {
@@ -121,6 +182,12 @@ static NativeChildMetrics spawn_and_capture_native(
         ::dup2(pipefd[1], STDOUT_FILENO);
         ::close(pipefd[1]);
 
+        if (shm_fd >= 0) {
+            int fd_flags = ::fcntl(shm_fd, F_GETFD);
+            if (fd_flags >= 0 && (fd_flags & FD_CLOEXEC)) {
+                (void)::fcntl(shm_fd, F_SETFD, fd_flags & ~FD_CLOEXEC);
+            }
+        }
         if (!shm_path.empty()) {
             ::setenv("FRAC_CAVITY_MMAP_PATH", shm_path.c_str(), 1);
         }
@@ -339,6 +406,85 @@ static int argmax_f32(const float* v, int n) {
     return best_i;
 }
 
+static size_t bind_llama2_arena(Llama2CavityArena& s, float* base_ptr, const Llama2Config& p, int kv_dim) {
+    float* a_ptr = base_ptr;
+    s.x           = a_ptr; a_ptr += p.dim;
+    s.xb          = a_ptr; a_ptr += p.dim;
+    s.xb2         = a_ptr; a_ptr += p.dim;
+    s.hb          = a_ptr; a_ptr += p.hidden_dim;
+    s.hb2         = a_ptr; a_ptr += p.hidden_dim;
+    s.q           = a_ptr; a_ptr += p.dim;
+    s.att         = a_ptr; a_ptr += size_t(p.n_heads) * size_t(p.seq_len);
+    s.logits      = a_ptr; a_ptr += p.vocab_size;
+    s.key_cache   = a_ptr; a_ptr += size_t(p.n_layers) * size_t(p.seq_len) * size_t(kv_dim);
+    s.value_cache = a_ptr; a_ptr += size_t(p.n_layers) * size_t(p.seq_len) * size_t(kv_dim);
+    return static_cast<size_t>(reinterpret_cast<uint8_t*>(a_ptr) - reinterpret_cast<uint8_t*>(base_ptr));
+}
+
+static inline uint64_t ss2_xorshift64(uint64_t& s) {
+    uint64_t x = s;
+    x ^= x << 13u;
+    x ^= x >> 7u;
+    x ^= x << 17u;
+    s = x;
+    return x;
+}
+
+static int select_branch_token(
+    const float* logits,
+    int vocab_size,
+    uint32_t branch_id,
+    bool first_step,
+    uint64_t& rng
+) {
+    if (vocab_size <= 1 || branch_id == 0u) {
+        return argmax_f32(logits, vocab_size);
+    }
+
+    // Collect top-K logits (K up to 16) for deterministic rank / temperature exploration
+    const int k_cap = std::min<int>(vocab_size, std::max<int>(16, static_cast<int>(branch_id) + 2));
+    std::vector<int> top_idx;
+    top_idx.reserve(static_cast<size_t>(k_cap));
+    for (int i = 0; i < vocab_size; ++i) {
+        if (static_cast<int>(top_idx.size()) < k_cap) {
+            top_idx.push_back(i);
+            std::sort(top_idx.begin(), top_idx.end(), [&](int a, int b) { return logits[a] > logits[b]; });
+        } else if (logits[i] > logits[top_idx.back()]) {
+            top_idx.back() = i;
+            for (size_t j = top_idx.size() - 1u; j > 0u && logits[top_idx[j]] > logits[top_idx[j - 1u]]; --j) {
+                std::swap(top_idx[j], top_idx[j - 1u]);
+            }
+        }
+    }
+
+    if (first_step) {
+        size_t rank = std::min<size_t>(branch_id, top_idx.size() - 1u);
+        return top_idx[rank];
+    }
+
+    // Beam-greedy on low branch indices; distinct temperature top-4 sampling on higher branches
+    if (branch_id <= 3u) {
+        return top_idx[0];
+    }
+
+    const size_t pool = std::min<size_t>(4u, top_idx.size());
+    const float temp = 0.25f + 0.18f * static_cast<float>(branch_id - 3u);
+    float max_l = logits[top_idx[0]];
+    float wts[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    float wsum = 0.0f;
+    for (size_t i = 0u; i < pool; ++i) {
+        wts[i] = std::exp((logits[top_idx[i]] - max_l) / temp);
+        wsum += wts[i];
+    }
+    float u = static_cast<float>((ss2_xorshift64(rng) >> 40u) & 0xFFFFFFu) / 16777216.0f;
+    float acc = 0.0f;
+    for (size_t i = 0u; i < pool; ++i) {
+        acc += wts[i] / (wsum > 1e-12f ? wsum : 1.0f);
+        if (u <= acc) return top_idx[i];
+    }
+    return top_idx[0];
+}
+
 } // namespace
 
 // ============================================================================
@@ -389,7 +535,7 @@ FracNativeBootResult boot_native_softspace_session(
         ? "frac_cavity_probe --status; frac_cavity_probe --free; frac_cavity_probe --df; frac_cavity_probe --meminfo; frac_cavity_probe --sparse-0p5pb"
         : cfg.shell_cmd;
 
-    auto child = spawn_and_capture_native({"/bin/sh", "-c", cmd_to_run}, shm.path, wk_dir, !cfg.quiet_output);
+    auto child = spawn_and_capture_native({"/bin/sh", "-c", cmd_to_run}, shm.path, shm.fd, wk_dir, !cfg.quiet_output);
     res.session_exit_code = child.exit_code;
     res.session_completed = (child.exit_code == 0);
     res.host_cpu_user_ms  = child.user_ms;
@@ -483,7 +629,7 @@ FracNativeRunResult run_native_on_softspace(const FracNativeRunConfig& cfg) {
     ScopedSharedCavityFile shm(fab, dummy_bm);
 
     std::vector<std::string> argv_vec = cfg.args.empty() ? std::vector<std::string>{cfg.binary_path} : cfg.args;
-    auto child = spawn_and_capture_native(argv_vec, shm.path, "", !cfg.quiet_stdout);
+    auto child = spawn_and_capture_native(argv_vec, shm.path, shm.fd, "", !cfg.quiet_stdout);
 
     res.exit_code      = child.exit_code;
     res.cpu_user_ms    = child.user_ms;
@@ -555,19 +701,88 @@ FracNativeLlmResult run_native_llm_on_softspace(const FracNativeLlmConfig& cfg) 
     constexpr size_t kArenaOffset = 256u * FRAC_PAGE_BYTES;
     float* a_ptr = reinterpret_cast<float*>(fab.active_ram() + kArenaOffset);
     Llama2CavityArena s{};
-    s.x           = a_ptr; a_ptr += p.dim;
-    s.xb          = a_ptr; a_ptr += p.dim;
-    s.xb2         = a_ptr; a_ptr += p.dim;
-    s.hb          = a_ptr; a_ptr += p.hidden_dim;
-    s.hb2         = a_ptr; a_ptr += p.hidden_dim;
-    s.q           = a_ptr; a_ptr += p.dim;
-    s.att         = a_ptr; a_ptr += size_t(p.n_heads) * size_t(p.seq_len);
-    s.logits      = a_ptr; a_ptr += p.vocab_size;
-    s.key_cache   = a_ptr; a_ptr += size_t(p.n_layers) * size_t(p.seq_len) * size_t(kv_dim);
-    s.value_cache = a_ptr; a_ptr += size_t(p.n_layers) * size_t(p.seq_len) * size_t(kv_dim);
-    size_t arena_bytes = reinterpret_cast<uint8_t*>(a_ptr) - (fab.active_ram() + kArenaOffset);
+    size_t arena_bytes = bind_llama2_arena(s, a_ptr, p, kv_dim);
     std::memset(fab.active_ram() + kArenaOffset, 0, arena_bytes);
     fab.refresh_primary_residency();
+
+    // Optional N4 Full-H32 base + 4 sparse 12% N2 XOR skill overlays benchmark over real loaded Llama-2 weights
+    uint32_t skill_mac_errors = 0u;
+    bool skill_toggle_bit_exact = true;
+    if (cfg.enable_n2_skills) {
+        const size_t total_weight_floats = (file_sz - sizeof(Llama2Config)) / sizeof(float);
+        const size_t avail_blocks = total_weight_floats / FRAC_N4_BLOCK;
+        const size_t n_skill_blocks = std::min<size_t>(avail_blocks, 256u);
+        if (n_skill_blocks >= 8u) {
+            constexpr int kNumSkills = 4;
+            const size_t n_floats = n_skill_blocks * FRAC_N4_BLOCK;
+            const float* w_base_slice = w.token_embedding_table;
+            FracN4Slab skill_root{}, skill_snap{};
+            if (frac_n4_slab_alloc(&skill_root, n_skill_blocks) == 0 &&
+                frac_n4_slab_alloc(&skill_snap, n_skill_blocks) == 0) {
+                skill_mac_errors += frac_n4_slab_seal_all(&skill_root, w_base_slice, FRAC_N3A_PROV_VERIFIED, 0u);
+                frac_n4_slab_copy(&skill_snap, &skill_root);
+
+                const size_t keep_blks = std::max<size_t>(1u, (n_skill_blocks * 12u + 99u) / 100u);
+                FracXorOverlay sk_ovs[kNumSkills]{};
+                size_t ov_tot_bytes = 0u;
+                std::vector<float> w_skill(n_floats);
+                std::vector<uint8_t> touched(n_skill_blocks, 0u);
+
+                for (int sk = 0; sk < kNumSkills; ++sk) {
+                    std::memcpy(w_skill.data(), w_base_slice, n_floats * sizeof(float));
+                    std::fill(touched.begin(), touched.end(), 0u);
+                    for (size_t k = 0u; k < keep_blks; ++k) {
+                        size_t blk = (k * 7u + static_cast<size_t>(sk) * 19u) % n_skill_blocks;
+                        while (touched[blk]) blk = (blk + 1u) % n_skill_blocks;
+                        touched[blk] = 1u;
+                        for (size_t j = 0u; j < FRAC_N4_BLOCK; ++j) {
+                            float delta = 0.015f * std::sin(static_cast<float>(sk + 1) * 0.7f +
+                                                            static_cast<float>(blk * FRAC_N4_BLOCK + j) * 0.11f);
+                            w_skill[blk * FRAC_N4_BLOCK + j] += delta;
+                        }
+                    }
+                    skill_mac_errors += frac_n4_ov_build(&sk_ovs[sk], &skill_root, w_skill.data(),
+                                                         touched.data(), FRAC_N3A_PROV_VERIFIED,
+                                                         static_cast<uint32_t>(sk + 1));
+                    ov_tot_bytes += frac_n4_ov_bytes(&sk_ovs[sk]);
+                }
+
+                // Warm cache + measure real sparse N2 XOR skill toggle latency
+                for (int sk = 0; sk < kNumSkills; ++sk) {
+                    frac_n4_ov_toggle(&skill_root, &sk_ovs[sk]);
+                    frac_n4_ov_toggle(&skill_root, &sk_ovs[sk]);
+                }
+                constexpr int kSwitchRoundTrips = 64;
+                auto t_sw0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < kSwitchRoundTrips; ++it) {
+                    const int sk = it & 3;
+                    frac_n4_ov_toggle(&skill_root, &sk_ovs[sk]);
+                    frac_n4_ov_toggle(&skill_root, &sk_ovs[sk]);
+                }
+                auto t_sw1 = std::chrono::steady_clock::now();
+                res.n2_skill_switch_us =
+                    std::chrono::duration<double, std::micro>(t_sw1 - t_sw0).count() /
+                    static_cast<double>(kSwitchRoundTrips * 2);
+
+                // Verify Master decode under active skill overlay and bit-exact toggle-back
+                std::vector<float> dec_chk(n_floats);
+                frac_n4_ov_toggle(&skill_root, &sk_ovs[0]);
+                skill_mac_errors += frac_n4_slab_decode_all(&skill_root, dec_chk.data(), 1);
+                frac_n4_ov_toggle(&skill_root, &sk_ovs[0]);
+                skill_toggle_bit_exact = (frac_n4_slab_equal(&skill_root, &skill_snap) == 1);
+
+                const size_t base_slab_bytes = n_skill_blocks * 8u * sizeof(FracParticle16);
+                const size_t dense_multi_skill_bytes = static_cast<size_t>(kNumSkills + 1) * n_floats * sizeof(float);
+                res.n2_skill_ram_ratio =
+                    static_cast<double>(dense_multi_skill_bytes) /
+                    static_cast<double>(base_slab_bytes + ov_tot_bytes);
+
+                for (int sk = 0; sk < kNumSkills; ++sk) frac_n4_ov_free(&sk_ovs[sk]);
+            }
+            frac_n4_slab_free(&skill_root);
+            frac_n4_slab_free(&skill_snap);
+        }
+    }
 
     int total_steps = std::min<int>(static_cast<int>(cfg.steps), p.seq_len - 1);
     int prompt_len  = static_cast<int>(cfg.prompt.size());
@@ -585,7 +800,7 @@ FracNativeLlmResult run_native_llm_on_softspace(const FracNativeLlmConfig& cfg) 
         token = next_tok;
     }
 
-    // Phase 2: Live Mid-Inference KV-Cache Checkpoint + Metal GPU Pass H Depth + Speculative Ba Branch
+    // Phase 2: Live Mid-Inference KV-Cache Checkpoint + Pass H Depth + K Parallel Isolated N5 Branches
     fab.refresh_primary_residency();
     fab.seal_checkpoint(1ull, 0ull, nullptr);
     res.checkpoint_merkle_root = fab.merkle().root_hex();
@@ -596,55 +811,166 @@ FracNativeLlmResult run_native_llm_on_softspace(const FracNativeLlmConfig& cfg) 
     int saved_pos   = pos;
 
     if (cfg.verify_metal_on_checkpoint) {
-        // Pick a live non-zero weight page (page 17) for hardware Pass H reversible depth audit
+        // Pick a live non-zero weight page (page 17) for hardware/OpenMP Pass H reversible depth audit
         res.metal_checkpoint_metrics = run_metal_pass_h_cavity_residency(
             fab.active_ram(), FRAC_HILBERT_SITES, cfg.metal_depth_D, 17u, 64u, 0.000244140625f
         );
     }
 
-    // Enter speculative Ba overlay epoch and run `speculative_steps` divergent tokens into KV-cache
-    fab.begin_overlay_epoch();
-    {
-        int spec_tok = (token ^ 0x20) & 0x7F; // Divergent speculative branch token
-        int spec_limit = std::min<int>(pos + static_cast<int>(cfg.speculative_steps), p.seq_len - 1);
-        for (int sp = pos; sp < spec_limit; ++sp) {
-            float* logits = llama2_forward_cavity(p, w, s, spec_tok, sp);
-            // Record speculative KV-cache mutations through the tracked cavity interface
-            size_t kv_off = kArenaOffset +
-                            (reinterpret_cast<uint8_t*>(s.key_cache + sp * kv_dim) - (fab.active_ram() + kArenaOffset));
-            fab.write_guest_bytes(static_cast<uint32_t>(FRAC_RAM_BASE + kv_off),
-                                  s.key_cache + sp * kv_dim, size_t(kv_dim) * sizeof(float));
-            spec_tok = argmax_f32(logits, p.vocab_size);
-            res.speculative_branch_text.push_back(static_cast<char>(spec_tok));
-            res.speculative_tokens_uncomputed++;
-        }
-        // Sync all mutated arena pages through write_guest_bytes so every dirty Hilbert page is tracked
-        for (size_t off = 0; off < arena_bytes; off += FRAC_PAGE_BYTES) {
-            size_t len = std::min<size_t>(FRAC_PAGE_BYTES, arena_bytes - off);
-            if (std::memcmp(fab.active_ram() + kArenaOffset + off, saved_arena.data() + off, len) != 0) {
-                std::vector<uint8_t> tmp(fab.active_ram() + kArenaOffset + off,
-                                         fab.active_ram() + kArenaOffset + off + len);
-                std::memcpy(fab.active_ram() + kArenaOffset + off, saved_arena.data() + off, len);
-                fab.write_guest_bytes(static_cast<uint32_t>(FRAC_RAM_BASE + kArenaOffset + off), tmp.data(), len);
+    // Execute K parallel isolated N5 speculative KV-cache branches anchored to checkpoint
+    const uint32_t K = (cfg.ss2_branches == 0u) ? 1u : cfg.ss2_branches;
+    const int spec_limit = std::min<int>(saved_pos + static_cast<int>(cfg.speculative_steps), p.seq_len - 1);
+    std::vector<std::vector<uint8_t>> branch_arenas(K, saved_arena);
+    std::vector<std::string> branch_texts(K);
+    std::vector<double> branch_coherence(K, 0.0);
+    std::vector<uint32_t> branch_tok_counts(K, 0u);
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int br_i = 0; br_i < static_cast<int>(K); ++br_i) {
+        const uint32_t br = static_cast<uint32_t>(br_i);
+        Llama2CavityArena bs{};
+        bind_llama2_arena(bs, reinterpret_cast<float*>(branch_arenas[br].data()), p, kv_dim);
+
+        int spec_tok = saved_token;
+        uint64_t br_rng = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(br + 1u) * 0xBF58476D1CE4E5B9ULL);
+        std::vector<double> probs(static_cast<size_t>(p.vocab_size), 0.0);
+        double seq_logprob_sum = 0.0;
+        double att_coh_sum = 0.0;
+        uint32_t steps_done = 0u;
+
+        for (int sp = saved_pos; sp < spec_limit; ++sp) {
+            float* logits = llama2_forward_cavity(p, w, bs, spec_tok, sp);
+
+            // Real sequence log-likelihood via numerically stable softmax over live Llama-2 logits
+            float max_l = logits[0];
+            for (int v = 1; v < p.vocab_size; ++v) {
+                if (logits[v] > max_l) max_l = logits[v];
             }
+            double sum_exp = 0.0;
+            for (int v = 0; v < p.vocab_size; ++v) {
+                double e = std::exp(static_cast<double>(logits[v] - max_l));
+                probs[static_cast<size_t>(v)] = e;
+                sum_exp += e;
+            }
+            const double inv_sum = (sum_exp > 1e-30) ? (1.0 / sum_exp) : 0.0;
+            for (int v = 0; v < p.vocab_size; ++v) {
+                probs[static_cast<size_t>(v)] *= inv_sum;
+            }
+
+            const int chosen = select_branch_token(logits, p.vocab_size, br, (sp == saved_pos), br_rng);
+            const double p_chosen = std::max<double>(probs[static_cast<size_t>(chosen)], 1e-12);
+            seq_logprob_sum += std::log(p_chosen);
+
+            // Real attention coherence (mean peak head attention concentration across heads)
+            double head_peak_sum = 0.0;
+            for (int h = 0; h < p.n_heads; ++h) {
+                const float* att_h = bs.att + static_cast<size_t>(h) * static_cast<size_t>(p.seq_len);
+                double peak_a = 0.0;
+                for (int t = 0; t <= sp; ++t) {
+                    if (static_cast<double>(att_h[t]) > peak_a) peak_a = static_cast<double>(att_h[t]);
+                }
+                head_peak_sum += peak_a;
+            }
+            att_coh_sum += head_peak_sum / static_cast<double>(std::max(1, p.n_heads));
+
+            branch_texts[br].push_back(static_cast<char>(chosen));
+            spec_tok = chosen;
+            steps_done++;
         }
-    }
-    res.speculative_dirty_pages = fab.dirty_overlay_pages();
-    {
-        EightTierMerkleTree spec_tree;
-        spec_tree.build_from_ram(fab.active_ram(), nullptr);
-        res.speculative_mutated_merkle_root = spec_tree.root_hex();
+
+        branch_tok_counts[br] = steps_done;
+        if (steps_done > 0u) {
+            const double geom_mean_prob = std::exp(seq_logprob_sum / static_cast<double>(steps_done));
+            const double mean_att_coh = att_coh_sum / static_cast<double>(steps_done);
+            branch_coherence[br] = geom_mean_prob + 0.5 * mean_att_coh;
+        }
     }
 
-    // Aufhebung uncomputation: cancel speculative KV-cache overlay back to exact checkpoint!
-    res.restore_byte_delta = fab.uncompute_overlay_to_base();
-    {
-        EightTierMerkleTree rest_tree;
-        rest_tree.build_from_ram(fab.active_ram(), nullptr);
-        res.restored_merkle_root = rest_tree.root_hex();
+    uint32_t winner_br = 0u;
+    for (uint32_t br = 1u; br < K; ++br) {
+        if (branch_coherence[br] > branch_coherence[winner_br]) {
+            winner_br = br;
+        }
     }
+
+    // Anchor every branch into fab's Hilbert KV-cache overlay, update dirty pages via incremental
+    // O(dirty * 8) 8-tier Merkle (verifying bit-exact parity with full rebuild), and unfold every
+    // branch back via bit-exact XOR Aufhebung before resuming canonical generation!
+    EightTierMerkleTree inc_tree = fab.merkle();
+    bool all_branches_restored = true;
+    bool all_merkle_parity = true;
+    double total_inc_merkle_ms = 0.0;
+    uint32_t total_spec_tokens = 0u;
+    uint32_t winner_dirty_pages = 0u;
+    std::string winner_mutated_root;
+    uint64_t max_restore_delta = 0ull;
+
+    for (uint32_t br = 0u; br < K; ++br) {
+        total_spec_tokens += branch_tok_counts[br];
+        fab.begin_overlay_epoch();
+        std::vector<uint16_t> dirty_ords;
+        dirty_ords.reserve((arena_bytes / FRAC_PAGE_BYTES) + 2u);
+
+        for (size_t off = 0u; off < arena_bytes; off += FRAC_PAGE_BYTES) {
+            const size_t len = std::min<size_t>(FRAC_PAGE_BYTES, arena_bytes - off);
+            if (std::memcmp(branch_arenas[br].data() + off, saved_arena.data() + off, len) != 0) {
+                fab.write_guest_bytes(static_cast<uint32_t>(FRAC_RAM_BASE + kArenaOffset + off),
+                                      branch_arenas[br].data() + off, len);
+                const uint16_t first_ord = static_cast<uint16_t>((kArenaOffset + off) / FRAC_PAGE_BYTES);
+                const uint16_t last_ord = static_cast<uint16_t>((kArenaOffset + off + len - 1u) / FRAC_PAGE_BYTES);
+                for (uint16_t ord = first_ord; ord <= last_ord; ++ord) {
+                    dirty_ords.push_back(ord);
+                }
+            }
+        }
+
+        const uint32_t br_dirty = fab.dirty_overlay_pages();
+        double inc_ms = 0.0;
+        inc_tree.update_dirty_pages(fab.active_ram(), dirty_ords, &inc_ms);
+        total_inc_merkle_ms += inc_ms;
+
+        if (br == winner_br) {
+            winner_dirty_pages = br_dirty;
+            winner_mutated_root = inc_tree.root_hex();
+            if (!inc_tree.verify_incremental_parity(fab.active_ram())) {
+                all_merkle_parity = false;
+            }
+        }
+
+        // Aufhebung uncomputation: cancel speculative KV-cache overlay back to exact checkpoint!
+        const uint64_t delta = fab.uncompute_overlay_to_base();
+        if (delta > max_restore_delta) max_restore_delta = delta;
+
+        double un_ms = 0.0;
+        inc_tree.update_dirty_pages(fab.active_ram(), dirty_ords, &un_ms);
+        total_inc_merkle_ms += un_ms;
+
+        if (delta != 0ull ||
+            std::memcmp(fab.active_ram() + kArenaOffset, saved_arena.data(), arena_bytes) != 0 ||
+            inc_tree.root_hex() != res.checkpoint_merkle_root) {
+            all_branches_restored = false;
+        }
+    }
+
+    if (!inc_tree.verify_incremental_parity(fab.active_ram())) {
+        all_merkle_parity = false;
+    }
+
+    res.ss2_branches_evaluated = K;
+    res.ss2_baseline_coherence = branch_coherence[0];
+    res.ss2_winner_coherence = branch_coherence[winner_br];
+    res.speculative_branch_text = branch_texts[winner_br];
+    res.speculative_tokens_uncomputed = total_spec_tokens;
+    res.speculative_dirty_pages = winner_dirty_pages;
+    res.speculative_mutated_merkle_root = winner_mutated_root;
+    res.restore_byte_delta = max_restore_delta;
+    res.restored_merkle_root = inc_tree.root_hex();
+    res.merkle_incremental_ms = total_inc_merkle_ms / static_cast<double>(2u * K);
+    res.merkle_incremental_parity = all_merkle_parity;
     res.kv_cache_bit_exact_restored =
-        (std::memcmp(fab.active_ram() + kArenaOffset, saved_arena.data(), arena_bytes) == 0) &&
+        all_branches_restored &&
         (res.restore_byte_delta == 0ull) &&
         (res.restored_merkle_root == res.checkpoint_merkle_root);
 
@@ -665,8 +991,10 @@ FracNativeLlmResult run_native_llm_on_softspace(const FracNativeLlmConfig& cfg) 
     res.tokens_generated = static_cast<uint32_t>(pos);
 
     if (!cfg.quiet_stdout) {
-        std::printf("%s\n[legacy_llama2_native_done steps=%u]\n",
-                    res.generated_text.c_str(), res.tokens_generated);
+        std::printf("%s\n[legacy_llama2_native_done steps=%u ss2_branches=%u win_coh=%.4f base_coh=%.4f n2_sw=%.2fus n2_ram=%.2fx inc_merkle=%.3fms]\n",
+                    res.generated_text.c_str(), res.tokens_generated,
+                    res.ss2_branches_evaluated, res.ss2_winner_coherence, res.ss2_baseline_coherence,
+                    res.n2_skill_switch_us, res.n2_skill_ram_ratio, res.merkle_incremental_ms);
         std::fflush(stdout);
     }
 
@@ -675,7 +1003,13 @@ FracNativeLlmResult run_native_llm_on_softspace(const FracNativeLlmConfig& cfg) 
     res.tokens_per_sec = (res.wall_ms > 1e-6)
         ? (double(res.tokens_generated + res.speculative_tokens_uncomputed) / (res.wall_ms / 1000.0))
         : 0.0;
-    res.ok = res.kv_cache_bit_exact_restored && (res.speculative_dirty_pages > 0u) &&
+    const bool n2_skills_ok = (!cfg.enable_n2_skills) ||
+        (skill_mac_errors == 0u && skill_toggle_bit_exact && res.n2_skill_ram_ratio >= 3.0);
+    const bool spec_dirty_ok = (cfg.speculative_steps == 0u) || (res.speculative_dirty_pages > 0u);
+    res.ok = res.kv_cache_bit_exact_restored &&
+             res.merkle_incremental_parity &&
+             spec_dirty_ok &&
+             n2_skills_ok &&
              (!cfg.verify_metal_on_checkpoint ||
               (res.metal_checkpoint_metrics.available &&
                res.metal_checkpoint_metrics.pass_h_decode_errors == 0u &&

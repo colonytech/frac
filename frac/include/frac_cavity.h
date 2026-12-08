@@ -93,6 +93,8 @@ struct ReversibleOverlayRecord {
     uint32_t               superblock_index = 0;
     uint8_t                element_index = 0;
     float                  delta_f32 = 0.0f;
+    uint32_t               xor_mask_u32 = 0u;
+    bool                   use_xor_uncompute = true;
     bool                   uncompute_zero_drift_verified = false;
 };
 
@@ -226,6 +228,11 @@ bool verify_cose_sign1_descriptor(const std::vector<uint8_t>& cose_bytes,
 class EightTierMerkleTree {
 public:
     void build_from_ram(const uint8_t* ram_16mb, double* elapsed_ms_out = nullptr);
+    void update_leaf(uint16_t ordinal, const uint8_t* raw_page_bytes);
+    void update_dirty_pages(const uint8_t* ram_16mb, const std::vector<uint16_t>& dirty_ords,
+                            double* elapsed_ms_out = nullptr);
+    bool verify_incremental_parity(const uint8_t* ram_16mb) const;
+    bool is_built() const { return built_; }
     const std::array<uint8_t,32>& root() const { return root_; }
     std::string root_hex() const;
     const HilbertLatticeAddress& leaf_address(uint16_t ordinal) const { return leaves_[ordinal]; }
@@ -236,6 +243,7 @@ private:
     std::array<HilbertLatticeAddress, FRAC_HILBERT_SITES> leaves_{};
     std::vector<std::vector<std::array<uint8_t,32>>>      tier_nodes_;
     std::array<uint8_t,32>                                root_{};
+    bool                                                  built_ = false;
 };
 
 // Five Fail-Closed Softspace Relying-Party Checks (Section 6 of draft-lmtlssss-softspace-00)
@@ -301,6 +309,7 @@ public:
     const SoftspaceBoundaryDescriptor& descriptor() const { return descriptor_; }
     const std::vector<uint8_t>& cose_envelope() const { return cose_envelope_; }
     const uint8_t* boundary_key() const { return boundary_key_.data(); }
+    bool ephemeral_key_active() const { return ephemeral_key_active_; }
 
     // Boundary ledger & HTTPC02 co-rotating root
     void record_boundary_event(const void* obs_bytes, size_t obs_len, uint64_t erased_bits, uint64_t insns);
@@ -338,6 +347,7 @@ private:
     SoftspaceBoundaryDescriptor descriptor_;
     std::vector<uint8_t>        cose_envelope_;
     std::array<uint8_t,32>      boundary_key_{};
+    bool                        ephemeral_key_active_ = false;
 
     uint64_t interior_bijective_steps_ = 0;
     uint64_t boundary_events_ = 0;

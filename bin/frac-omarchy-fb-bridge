@@ -1,6 +1,11 @@
 #!/bin/bash
 
-# frac-omarchy-fb-bridge — Bridge Softspace 320x200 linear cavity framebuffer to Omarchy/Hyprland
+# frac-omarchy-fb-bridge -- Pure-Softspace v2.0 Compositor & Video Display Bridge
+#
+# Upgrades the legacy 320x200 static PPM dump to invoke `frac compositor`
+# (8x8 Hilbert N4 + N2 XOR dirty-tile compositor) and `frac video`
+# (1080p orbital Pure-Softspace video renderer), while preserving full
+# backward compatibility whenever a `.ppm` output path is passed.
 
 set -euo pipefail
 
@@ -13,11 +18,90 @@ if [[ -z ${OMARCHY_PATH:-} ]]; then
   export OMARCHY_PATH
 fi
 
-OUT_PPM="${1:-$OMARCHY_PATH/frac/build/softspace_fb.ppm}"
+FRAC_BIN="$OMARCHY_PATH/bin/frac"
+RUNTIME_DIR="${FRAC_ZERO_DISK_TMPFS:-${XDG_RUNTIME_DIR:-/run/frac}}"
+STATUS_JSON=""
+if [[ -d "$RUNTIME_DIR" && -w "$RUNTIME_DIR" ]]; then
+  STATUS_JSON="$RUNTIME_DIR/frac-softspace-status.json"
+fi
 
-"$OMARCHY_PATH/bin/frac" boot \
-  --quiet \
-  --fb-out "$OUT_PPM" \
-  --cmd "/usr/bin/frac_guest_probe"
+show_usage() {
+  cat <<'EOF'
+frac-omarchy-fb-bridge -- Pure-Softspace v2.0 Display & Video Bridge
 
-printf '{"ok":true,"framebuffer_ppm":"%s","resolution":"320x200","format":"XRGB8888->P6"}\n' "$OUT_PPM"
+Usage:
+  frac-omarchy-fb-bridge                          Run live 8x8 Hilbert N4/N2 XOR compositor benchmark
+  frac-omarchy-fb-bridge compositor [args...]     Invoke `frac compositor` with optional flags
+  frac-omarchy-fb-bridge video [args...]          Invoke `frac video` (1080p Pure-Softspace video renderer)
+  frac-omarchy-fb-bridge <output.mp4> [args...]   Render Pure-Softspace video directly via pipe to <output.mp4>
+  frac-omarchy-fb-bridge <output.ppm> [args...]   Backward-compatible P6 PPM frame dump via compositor/boot
+EOF
+}
+
+if (( $# == 0 )); then
+  if [[ -n "$STATUS_JSON" ]]; then
+    exec "$FRAC_BIN" compositor --status-json "$STATUS_JSON"
+  else
+    exec "$FRAC_BIN" compositor
+  fi
+fi
+
+FIRST="$1"
+case "$FIRST" in
+  -h | --help | help)
+    show_usage
+    exit 0
+    ;;
+  compositor)
+    shift
+    if [[ -n "$STATUS_JSON" && " $* " != *" --status-json "* ]]; then
+      exec "$FRAC_BIN" compositor --status-json "$STATUS_JSON" "$@"
+    else
+      exec "$FRAC_BIN" compositor "$@"
+    fi
+    ;;
+  video)
+    shift
+    if [[ -n "$STATUS_JSON" && " $* " != *" --status-json "* ]]; then
+      exec "$FRAC_BIN" video --status-json "$STATUS_JSON" "$@"
+    else
+      exec "$FRAC_BIN" video "$@"
+    fi
+    ;;
+  *.mp4)
+    OUT_MP4="$1"
+    shift
+    if [[ -n "$STATUS_JSON" && " $* " != *" --status-json "* ]]; then
+      exec "$FRAC_BIN" video --out "$OUT_MP4" --status-json "$STATUS_JSON" "$@"
+    else
+      exec "$FRAC_BIN" video --out "$OUT_MP4" "$@"
+    fi
+    ;;
+  *.ppm)
+    OUT_PPM="$1"
+    shift
+    # Try upgraded Pure-Softspace v2.0 compositor PPM preview first; fall back to legacy boot bridge
+    if [[ -n "$STATUS_JSON" ]]; then
+      if "$FRAC_BIN" compositor --ppm-out "$OUT_PPM" --status-json "$STATUS_JSON" "$@" 2>/dev/null; then
+        exit 0
+      fi
+    else
+      if "$FRAC_BIN" compositor --ppm-out "$OUT_PPM" "$@" 2>/dev/null; then
+        exit 0
+      fi
+    fi
+    "$FRAC_BIN" boot \
+      --quiet \
+      --fb-out "$OUT_PPM" \
+      --cmd "/usr/bin/frac_guest_probe"
+    printf '{"ok":true,"framebuffer_ppm":"%s","resolution":"320x200","format":"XRGB8888->P6","mode":"legacy_boot_fallback"}\n' "$OUT_PPM"
+    ;;
+  *)
+    # Forward unknown flags directly to `frac compositor`
+    if [[ -n "$STATUS_JSON" && " $* " != *" --status-json "* ]]; then
+      exec "$FRAC_BIN" compositor --status-json "$STATUS_JSON" "$@"
+    else
+      exec "$FRAC_BIN" compositor "$@"
+    fi
+    ;;
+esac

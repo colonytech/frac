@@ -113,6 +113,8 @@ struct FracNativeLlmConfig {
     uint32_t    metal_depth_D = 32u;
     bool        quiet_stdout = false;
     bool        verify_metal_on_checkpoint = true;
+    uint32_t    ss2_branches = 8u;
+    bool        enable_n2_skills = true;
 };
 
 struct FracNativeLlmResult {
@@ -130,6 +132,13 @@ struct FracNativeLlmResult {
     uint64_t          restore_byte_delta = 0;
     bool              kv_cache_bit_exact_restored = false;
     MetalBenchMetrics metal_checkpoint_metrics;
+    uint32_t          ss2_branches_evaluated = 0;
+    double            ss2_winner_coherence = 0.0;
+    double            ss2_baseline_coherence = 0.0;
+    double            n2_skill_switch_us = 0.0;
+    double            n2_skill_ram_ratio = 1.0;
+    double            merkle_incremental_ms = 0.0;
+    bool              merkle_incremental_parity = false;
 };
 
 FracNativeBootResult boot_native_softspace_session(

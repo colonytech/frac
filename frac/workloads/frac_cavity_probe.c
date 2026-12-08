@@ -113,7 +113,7 @@ int main(int argc, char **argv) {
         s2_ok     = hdr->stage2_max_capacity_proven;
         s3_pages  = hdr->stage3_settled_pages;
         s3_parts  = hdr->stage3_settled_particles;
-        strncpy(ren_hex, hdr->ren_merkle_root, sizeof(ren_hex) - 1);
+        snprintf(ren_hex, sizeof(ren_hex), "%.64s", hdr->ren_merkle_root);
     } else {
         (void)read_sysfs_u64("elastic_potential_bytes", &pot_bytes);
         (void)read_sysfs_u64("resident_bytes", &res_bytes);
