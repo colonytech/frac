@@ -148,6 +148,18 @@ video | ra)
   ensure_engine
   exec "$ENGINE" video "$@"
   ;;
+mmu-snap | mmu)
+  ensure_engine
+  exec "$ENGINE" mmu-snap "$@"
+  ;;
+gpu-probe | gpu)
+  ensure_engine
+  exec "$ENGINE" gpu-probe "$@"
+  ;;
+bench-std)
+  ensure_engine
+  exec "$ENGINE" bench-std "$@"
+  ;;
 demo | heka)
   ensure_engine
   exec "$ENGINE" demo "$@"

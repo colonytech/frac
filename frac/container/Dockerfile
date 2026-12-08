@@ -64,6 +64,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /src/bin /opt/frac/bin
 COPY --from=builder /src/frac/build /opt/frac/frac/build
+COPY --from=builder /src/frac/fixtures /opt/frac/frac/fixtures
 COPY --from=builder /src/frac/container/entrypoint.sh /opt/frac/frac/container/entrypoint.sh
 COPY --from=builder /src/frac/container/webgpu-portal /opt/frac/frac/container/webgpu-portal
 COPY --from=builder /src/frac/omarchy /opt/frac/frac/omarchy

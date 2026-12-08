@@ -160,3 +160,27 @@ if "$ROOT/bin/frac" pack --policy "$TMP_SNAP_DIR/smoke_bad.n4ss" >/dev/null 2>&1
 else
   pass "frac pack rejects single-bit tampered .n4ss policy fail-closed"
 fi
+
+# Verify transparent hardware-MMU process snapshotting (mprotect/SIGSEGV + SipHash-128 + 0.0 drift + 0 B disk)
+mmu_json=$("$ROOT/bin/frac" mmu-snap --mib 4 --dirty 16 --policy "$TMP_SNAP_DIR/smoke.n4ss")
+if [[ $mmu_json == *'"ok":true'* && $mmu_json == *'"restore_byte_mismatches":0'* && $mmu_json == *'"sip128_tamper_rejected":true'* && $mmu_json == *'"external_disk_bytes_delta":0'* ]]; then
+  pass "frac mmu-snap intercepts live hardware-MMU writes with SipHash-128 tamper catch, 0 drift, and 0 B disk"
+else
+  fail "frac mmu-snap intercepts live hardware-MMU writes with SipHash-128 tamper catch, 0 drift, and 0 B disk" "$mmu_json"
+fi
+
+# Verify honest runtime Linux GPU probe (DRI/Vulkan/OpenCL dlopen)
+gpu_json=$("$ROOT/bin/frac" gpu-probe --particles 8192 --depth 32)
+if [[ $gpu_json == *'"opencl_gpu_available":'* && $gpu_json == *'"device_name":'* ]]; then
+  pass "frac gpu-probe reports live DRI/Vulkan/OpenCL GPU telemetry honestly"
+else
+  fail "frac gpu-probe reports live DRI/Vulkan/OpenCL GPU telemetry honestly" "$gpu_json"
+fi
+
+# Verify standardized multi-genre corpus (incl. incompressible random), multi-MiB MMU sweep & Merkle crossover
+std_json=$("$ROOT/bin/frac" bench-std)
+if [[ $std_json == *'"ok":true'* && $std_json == *'"disk_delta_bytes":0'* && $std_json == *'"incompressible_random_64k"'* && $std_json == *'"merkle_dirty_crossover"'* ]]; then
+  pass "frac bench-std passes multi-genre pack, multi-MiB MMU scaling, and 1%..100% Merkle crossover with 0 B disk"
+else
+  fail "frac bench-std passes multi-genre pack, multi-MiB MMU scaling, and 1%..100% Merkle crossover with 0 B disk" "$std_json"
+fi

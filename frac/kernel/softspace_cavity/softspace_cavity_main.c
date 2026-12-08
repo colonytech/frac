@@ -18,7 +18,11 @@
 #include <linux/mm.h>
 #include <linux/vmalloc.h>
 #include <linux/slab.h>
-#include <linux/mutex.h>
+#include <linux/rwsem.h>
+#include <linux/atomic.h>
+#include <linux/bitmap.h>
+#include <linux/random.h>
+#include <linux/version.h>
 #include <linux/uaccess.h>
 #include <linux/io.h>
 #include <linux/of.h>
@@ -31,6 +35,7 @@
 
 #include "softspace_cavity.h"
 #include "../../include/frac_merkle_canonical.h"
+#include "../../include/frac_crypto128.h"
 
 #define SOFTSPACE_MERKLE_TOTAL_NODES 5463U
 
@@ -51,7 +56,7 @@ struct softspace_sparse_page {
 };
 
 struct softspace_dev {
-	struct mutex lock;
+	struct rw_semaphore rwlock;
 	u8 *active_pages;
 	u8 *base_pages;
 	u8 *xor_overlay;
@@ -66,11 +71,13 @@ struct softspace_dev {
 	bool overlay_active;
 	u64 chain_height;
 	u64 interior_steps;
-	u64 boundary_erased_bits;
+	atomic64_t boundary_erased_bits;
 	u8 (*merkle_nodes)[32];
 	bool merkle_built;
 	u8 merkle_root[32];
 	u8 httpc02_sync_root[32];
+	u8 sip_key16[16];
+	u8 sip128_tag[16];
 	void __iomem *mmio_base;
 	struct crypto_shash *sha256_tfm;
 	struct proc_dir_entry *proc_entry;
@@ -152,6 +159,7 @@ static void softspace_recompute_merkle_locked(struct softspace_dev *ss)
 	}
 
 	memcpy(ss->merkle_root, ss->merkle_nodes[softspace_merkle_tier_offs[8]], 32U);
+	frac_siphash24_128(ss->sip_key16, ss->merkle_root, 32U, ss->sip128_tag);
 	ss->merkle_built = true;
 }
 
@@ -182,6 +190,7 @@ static void softspace_merkle_update_leaf_locked(struct softspace_dev *ss, u16 or
 	}
 
 	memcpy(ss->merkle_root, ss->merkle_nodes[softspace_merkle_tier_offs[8]], 32U);
+	frac_siphash24_128(ss->sip_key16, ss->merkle_root, 32U, ss->sip128_tag);
 }
 
 static loff_t softspace_llseek(struct file *filp, loff_t offset, int whence)
@@ -199,7 +208,7 @@ static ssize_t softspace_read(struct file *filp, char __user *buf, size_t count,
 	if ((u64)count > SOFTSPACE_ELASTIC_POTENTIAL_BYTES - (u64)*ppos)
 		count = (size_t)(SOFTSPACE_ELASTIC_POTENTIAL_BYTES - (u64)*ppos);
 
-	mutex_lock(&g_ssdev->lock);
+	down_read(&g_ssdev->rwlock);
 	while (pos < count) {
 		u64 cur = (u64)*ppos + pos;
 		u64 pg = cur >> 12;
@@ -227,11 +236,11 @@ static ssize_t softspace_read(struct file *filp, char __user *buf, size_t count,
 		pos += chunk;
 	}
 	*ppos += count;
-	g_ssdev->boundary_erased_bits += (u64)count * 8ULL;
+	atomic64_add((s64)count * 8LL, &g_ssdev->boundary_erased_bits);
 	ret = (ssize_t)count;
 
 out_unlock:
-	mutex_unlock(&g_ssdev->lock);
+	up_read(&g_ssdev->rwlock);
 	return ret;
 }
 
@@ -247,7 +256,7 @@ static ssize_t softspace_write(struct file *filp, const char __user *buf, size_t
 	if (count == 0)
 		return 0;
 
-	mutex_lock(&g_ssdev->lock);
+	down_write(&g_ssdev->rwlock);
 	while (pos < count) {
 		u64 cur = (u64)*ppos + pos;
 		u64 pg = cur >> 12;
@@ -305,11 +314,11 @@ static ssize_t softspace_write(struct file *filp, const char __user *buf, size_t
 		pos += chunk;
 	}
 	*ppos += count;
-	g_ssdev->boundary_erased_bits += (u64)count * 8ULL;
+	atomic64_add((s64)count * 8LL, &g_ssdev->boundary_erased_bits);
 	ret = (ssize_t)count;
 
 out_unlock:
-	mutex_unlock(&g_ssdev->lock);
+	up_write(&g_ssdev->rwlock);
 	return ret;
 }
 
@@ -326,25 +335,40 @@ static long softspace_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 {
 	long ret = 0;
 
-	mutex_lock(&g_ssdev->lock);
-	switch (cmd) {
-	case SOFTSPACE_IOC_GET_INFO: {
-		u64 alloc_cav = softspace_allocated_cavities_locked(g_ssdev);
-		u32 dirty_prim = bitmap_weight(g_ssdev->dirty_bitmap, SOFTSPACE_HILBERT_SITES);
-		struct softspace_cavity_info info = {
-			.abi_version = 2U,
-			.hilbert_sites = SOFTSPACE_HILBERT_SITES,
-			.page_bytes = SOFTSPACE_PAGE_BYTES,
-			.dirty_overlay_pages = dirty_prim + (u32)g_ssdev->sparse_dirty_count,
-			.elastic_potential_bytes = SOFTSPACE_ELASTIC_POTENTIAL_BYTES,
-			.resident_bytes = alloc_cav * SOFTSPACE_PAGE_BYTES,
-			.allocated_cavities = alloc_cav,
-			.stage3_active_particles = g_ssdev->stage3_active_particles,
-			.bios_stage_mask = g_ssdev->bios_stage_mask,
-			.interior_bijective_steps = g_ssdev->interior_steps,
-			.boundary_erased_bits = g_ssdev->boundary_erased_bits,
-			.chain_height = g_ssdev->chain_height,
-		};
+	if (cmd == SOFTSPACE_IOC_HILBERT_MAP) {
+		struct softspace_hilbert_coord hc;
+
+		if (copy_from_user(&hc, (void __user *)arg, sizeof(hc)))
+			return -EFAULT;
+		hc.ordinal &= 0xFFFU;
+		softspace_hilbert_ord_to_xyz(hc.ordinal, hc.xyz);
+		hc.vessel_d12 = hc.ordinal % 12U;
+		if (copy_to_user((void __user *)arg, &hc, sizeof(hc)))
+			return -EFAULT;
+		return 0;
+	}
+
+	if (cmd == SOFTSPACE_IOC_GET_INFO) {
+		struct softspace_cavity_info info;
+		u64 alloc_cav;
+		u32 dirty_prim;
+
+		down_read(&g_ssdev->rwlock);
+		alloc_cav = softspace_allocated_cavities_locked(g_ssdev);
+		dirty_prim = bitmap_weight(g_ssdev->dirty_bitmap, SOFTSPACE_HILBERT_SITES);
+		memset(&info, 0, sizeof(info));
+		info.abi_version = 2U;
+		info.hilbert_sites = SOFTSPACE_HILBERT_SITES;
+		info.page_bytes = SOFTSPACE_PAGE_BYTES;
+		info.dirty_overlay_pages = dirty_prim + (u32)g_ssdev->sparse_dirty_count;
+		info.elastic_potential_bytes = SOFTSPACE_ELASTIC_POTENTIAL_BYTES;
+		info.resident_bytes = alloc_cav * SOFTSPACE_PAGE_BYTES;
+		info.allocated_cavities = alloc_cav;
+		info.stage3_active_particles = g_ssdev->stage3_active_particles;
+		info.bios_stage_mask = g_ssdev->bios_stage_mask;
+		info.interior_bijective_steps = g_ssdev->interior_steps;
+		info.boundary_erased_bits = (u64)atomic64_read(&g_ssdev->boundary_erased_bits);
+		info.chain_height = g_ssdev->chain_height;
 		if (g_ssdev->mmio_base) {
 			info.interior_bijective_steps += readl(g_ssdev->mmio_base + 0x28);
 			info.stage3_active_particles = readl(g_ssdev->mmio_base + 0x58);
@@ -352,10 +376,14 @@ static long softspace_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 		}
 		memcpy(info.merkle_root, g_ssdev->merkle_root, 32U);
 		memcpy(info.httpc02_sync_root, g_ssdev->httpc02_sync_root, 32U);
+		up_read(&g_ssdev->rwlock);
 		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
-			ret = -EFAULT;
-		break;
+			return -EFAULT;
+		return 0;
 	}
+
+	down_write(&g_ssdev->rwlock);
+	switch (cmd) {
 	case SOFTSPACE_IOC_SEAL_CHECKPOINT: {
 		struct softspace_overlay_op op = { 0 };
 		struct softspace_sparse_page *sp;
@@ -467,25 +495,11 @@ static long softspace_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 			ret = -EFAULT;
 		break;
 	}
-	case SOFTSPACE_IOC_HILBERT_MAP: {
-		struct softspace_hilbert_coord hc;
-
-		if (copy_from_user(&hc, (void __user *)arg, sizeof(hc))) {
-			ret = -EFAULT;
-			break;
-		}
-		hc.ordinal &= 0xFFFU;
-		softspace_hilbert_ord_to_xyz(hc.ordinal, hc.xyz);
-		hc.vessel_d12 = hc.ordinal % 12U;
-		if (copy_to_user((void __user *)arg, &hc, sizeof(hc)))
-			ret = -EFAULT;
-		break;
-	}
 	default:
 		ret = -ENOTTY;
 		break;
 	}
-	mutex_unlock(&g_ssdev->lock);
+	up_write(&g_ssdev->rwlock);
 	return ret;
 }
 
@@ -493,7 +507,7 @@ static int softspace_proc_show(struct seq_file *m, void *v)
 {
 	u64 alloc_cav, res_bytes;
 
-	mutex_lock(&g_ssdev->lock);
+	down_read(&g_ssdev->rwlock);
 	alloc_cav = softspace_allocated_cavities_locked(g_ssdev);
 	res_bytes = alloc_cav * SOFTSPACE_PAGE_BYTES;
 	seq_printf(m, "SoftspaceAddressableRef: %llu kB\n",
@@ -510,7 +524,8 @@ static int softspace_proc_show(struct seq_file *m, void *v)
 		   (unsigned long long)g_ssdev->sparse_allocated_count);
 	seq_printf(m, "SoftspaceStage3Partcls:  %u\n",
 		   g_ssdev->stage3_active_particles);
-	mutex_unlock(&g_ssdev->lock);
+	seq_printf(m, "SoftspaceSip128Tag:      %*phN\n", 16, g_ssdev->sip128_tag);
+	up_read(&g_ssdev->rwlock);
 	return 0;
 }
 
@@ -524,9 +539,9 @@ static ssize_t resident_bytes_show(struct device *dev, struct device_attribute *
 {
 	u64 res;
 
-	mutex_lock(&g_ssdev->lock);
+	down_read(&g_ssdev->rwlock);
 	res = softspace_allocated_cavities_locked(g_ssdev) * SOFTSPACE_PAGE_BYTES;
-	mutex_unlock(&g_ssdev->lock);
+	up_read(&g_ssdev->rwlock);
 	return sysfs_emit(buf, "%llu\n", (unsigned long long)res);
 }
 static DEVICE_ATTR_RO(resident_bytes);
@@ -535,9 +550,9 @@ static ssize_t allocated_cavities_show(struct device *dev, struct device_attribu
 {
 	u64 cav;
 
-	mutex_lock(&g_ssdev->lock);
+	down_read(&g_ssdev->rwlock);
 	cav = softspace_allocated_cavities_locked(g_ssdev);
-	mutex_unlock(&g_ssdev->lock);
+	up_read(&g_ssdev->rwlock);
 	return sysfs_emit(buf, "%llu\n", (unsigned long long)cav);
 }
 static DEVICE_ATTR_RO(allocated_cavities);
@@ -601,11 +616,18 @@ static int __init softspace_cavity_init(void)
 {
 	int err;
 
+	if (!frac_siphash24_128_selftest()) {
+		pr_err("softspace_cavity: FAIL-CLOSED SipHash-2-4-128 KAT mismatch\n");
+		return -EIO;
+	}
+
 	g_ssdev = kzalloc(sizeof(*g_ssdev), GFP_KERNEL);
 	if (!g_ssdev)
 		return -ENOMEM;
 
-	mutex_init(&g_ssdev->lock);
+	init_rwsem(&g_ssdev->rwlock);
+	atomic64_set(&g_ssdev->boundary_erased_bits, 0LL);
+	get_random_bytes(g_ssdev->sip_key16, sizeof(g_ssdev->sip_key16));
 	xa_init(&g_ssdev->sparse_pages);
 	g_ssdev->active_pages    = vmalloc_user(SOFTSPACE_CAVITY_RAM_BYTES);
 	g_ssdev->base_pages      = vzalloc(SOFTSPACE_CAVITY_RAM_BYTES);
@@ -638,13 +660,17 @@ static int __init softspace_cavity_init(void)
 	}
 
 	g_ssdev->proc_entry = proc_create_single("softspace_meminfo", 0444, NULL, softspace_proc_show);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
 	g_ssdev->sys_class = class_create("softspace");
+#else
+	g_ssdev->sys_class = class_create(THIS_MODULE, "softspace");
+#endif
 	if (!IS_ERR(g_ssdev->sys_class)) {
 		g_ssdev->sys_dev = device_create_with_groups(g_ssdev->sys_class, NULL, MKDEV(0, 0),
 							     g_ssdev, softspace_sysfs_groups, "softspace0");
 	}
 
-	pr_info("softspace_cavity: /dev/softspace0 + /proc/softspace_meminfo online (Nu ref 10^15 B, Khet sparse Pass H)\n");
+	pr_info("softspace_cavity: /dev/softspace0 + /proc/softspace_meminfo online (Nu ref 10^15 B, rwsem + SipHash-128)\n");
 	return 0;
 
 err_free:

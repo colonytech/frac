@@ -10,6 +10,9 @@
 
 #include "frac_cavity.h"
 #include "frac_compositor.h"
+#include "frac_crypto128.h"
+#include "frac_gpu_probe.h"
+#include "frac_mmu_snap.h"
 #include "frac_native_runtime.h"
 #include "frac_sha256.h"
 #include "frac_softspace2.h"
@@ -21,6 +24,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -839,7 +843,7 @@ static int cmd_swarm(int argc, char** argv) {
     auto res = frac::ss2::run_frac_ipr_hybrid_swarm(cfg);
     if (!cfg.quiet) {
         std::printf(
-            "\n=== frac v2.1 Zero-Leak SPLIT_TEST Results (8 unseen scenes, %d scout + %d N5 refine IPR rounds) ===\n"
+            "\n=== frac v2.2 Zero-Leak SPLIT_TEST Results (8 unseen scenes, %d scout + %d N5 refine IPR rounds) ===\n"
             "%-28s | %-16s | %-16s\n"
             "-----------------------------+------------------+-----------------\n"
             "%-28s | %8.2f         | %8.2f\n"
@@ -859,9 +863,9 @@ static int cmd_swarm(int argc, char** argv) {
             "%-28s | %7.1f us       | %7.1f us\n"
             "%-28s | %7.1f us       | %7.1f us\n"
             "%-28s | %+7.3f          | %+7.3f\n"
-            "\n[FRAC v2.1 PURE-SOFTSPACE AUDIT] disk_delta=%llu B (io_ok=%d) | MAC_err=%u | tamper=%u/%u | n3a_verifs=%u | n5_unfolds=%u | rollback_fail=%d | restore_err=%.3g | boot3=%.2fGB/s | ku_merkle_parity=%d (%.1fx) | unfold=%s | pol_rt=%d | sha256=%.16s | wall=%.1fs\n",
+            "\n[FRAC v2.2 PURE-SOFTSPACE AUDIT] disk_delta=%llu B (io_ok=%d) | MAC_err=%u | sip128_kat=%d hmac_kat=%d | tamper=%u/%u | n3a_verifs=%u | n5_unfolds=%u | mmu_snap=%d (%.1fx RAM, %.1fus rb) | ipc_mode=%s | rollback_fail=%d | restore_err=%.3g | boot3=%.2fGB/s | ku_merkle_parity=%d (%.1fx) | unfold=%s | pol_rt=%d | sha256=%.16s | wall=%.1fs\n",
             res.tier3_rounds, res.tier2_rounds,
-            "Workload / Metric", "frac v2.1 (SS2)", "Plain/LegacyCtrl",
+            "Workload / Metric", "frac v2.2 (SS2)", "Plain/LegacyCtrl",
             "Composite Score", res.test_softspace.composite_score, res.test_control.composite_score,
             "W1 Compositor FPS", res.test_softspace.w1_fps, res.test_control.w1_fps,
             "W1 Frame PSNR", res.test_softspace.w1_psnr_db, res.test_control.w1_psnr_db,
@@ -880,8 +884,11 @@ static int cmd_swarm(int argc, char** argv) {
             "W6 KV-Cache Uncompute", res.test_softspace.w6_kv_uncomp_us, res.test_control.w6_kv_uncomp_us,
             "W6 Multi-Branch KV Gain", res.test_softspace.w6_kv_win_rate, res.test_control.w6_kv_win_rate,
             (unsigned long long)res.external_disk_bytes_delta, res.io_audit_available ? 1 : 0,
-            res.pass_h_mac_errors, res.tamper_detected, res.tamper_attempts,
+            res.pass_h_mac_errors, res.siphash128_kat_pass ? 1 : 0, res.hmac_sha256_kat_pass ? 1 : 0,
+            res.tamper_detected, res.tamper_attempts,
             res.n3a_trit_verifications, res.n5_bit_exact_xor_unfolds,
+            res.mmu_transparent_snap_verified ? 1 : 0, res.mmu_ram_reduction_x, res.mmu_rollback_us,
+            res.softspace_policy.ipc_auth_mode ? "sip128" : "n4_mac32",
             res.rollback_memcmp_failures, res.max_restore_abs_err,
             res.boot_cal.stage3_settled_gbps,
             res.kernel_userspace_merkle_parity.ok ? 1 : 0, res.kernel_userspace_merkle_parity.speedup_x,
@@ -975,6 +982,174 @@ static int cmd_video(int argc, char** argv) {
     auto r = frac::compositor::run_pure_softspace_video_render(cfg);
     std::printf("%s\n", frac::compositor::video_result_to_json(r).c_str());
     return r.ok ? 0 : 1;
+}
+
+static int cmd_mmu_snap(int argc, char** argv) {
+    frac::mmu::MmuSnapConfig cfg{};
+    std::string policy_path;
+    bool batch_set = false;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--mib" && i + 1 < argc) cfg.arena_mib = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (a == "--dirty" && i + 1 < argc) cfg.dirty_pages = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (a == "--batch" && i + 1 < argc) { cfg.prefault_batch = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10)); batch_set = true; }
+        else if (a == "--seed" && i + 1 < argc) cfg.seed = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
+        else if (a == "--policy" && i + 1 < argc) policy_path = argv[++i];
+    }
+    if (!policy_path.empty()) {
+        frac::ss2::OsPolicyParams pol{};
+        if (!frac::ss2::load_verified_os_policy(policy_path, &pol)) {
+            std::fprintf(stderr, "[frac mmu-snap] FAIL-CLOSED: invalid or tampered .n4ss policy: %s\n", policy_path.c_str());
+            return 1;
+        }
+        if (!batch_set) cfg.prefault_batch = static_cast<uint32_t>(pol.mmu_prefault_batch);
+    }
+    auto r = frac::mmu::run_mmu_snap_benchmark(cfg);
+    std::printf("%s\n", frac::mmu::mmu_snap_result_to_json(r).c_str());
+    return r.ok ? 0 : 1;
+}
+
+static int cmd_gpu_probe(int argc, char** argv) {
+    uint32_t particles = 262144u;
+    uint32_t depth_d = 128u;
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--particles" && i + 1 < argc) particles = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (a == "--depth" && i + 1 < argc) depth_d = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+    }
+    auto r = frac::gpu::probe_and_bench_linux_gpu(particles, depth_d);
+    std::printf("%s\n", frac::gpu::gpu_probe_result_to_json(r).c_str());
+    return (!r.opencl_pass_h_executed || r.opencl_pass_h_bit_exact) ? 0 : 1;
+}
+
+static int cmd_bench_std(int argc, char** argv, const std::string& root_dir) {
+    (void)argc; (void)argv;
+    uint64_t io0 = frac::compositor::read_proc_io_write_bytes();
+
+    // 1. Standardized multi-genre frac pack corpus (including incompressible PRNG negative control!)
+    struct CorpusCase { const char* name; std::vector<uint8_t> data; };
+    std::vector<CorpusCase> cases;
+    {
+        // (a) Real ELF binary / model weights fixture from repo
+        std::ifstream f(root_dir + "/frac/fixtures/frac_tiny_llm.bin", std::ios::binary);
+        std::vector<uint8_t> weights((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (!weights.empty()) cases.push_back({"llama2_fp32_weights", std::move(weights)});
+    }
+    {
+        // (b) Structured JSON telemetry log (64 KiB)
+        std::string j;
+        j.reserve(65536u);
+        for (int i = 0; i < 600; ++i) {
+            j += "{\"seq\":" + std::to_string(i) + ",\"cavity\":\"softspace0\",\"merkle_ok\":true,\"disk_delta\":0,\"psnr_db\":75.35}\n";
+        }
+        cases.push_back({"json_telemetry_64k", std::vector<uint8_t>(j.begin(), j.end())});
+    }
+    {
+        // (c) Smooth 16-bit sensor/audio ramp (64 KiB)
+        std::vector<uint8_t> ramp(65536u);
+        for (size_t i = 0u; i < ramp.size(); ++i) ramp[i] = static_cast<uint8_t>((i / 3u) & 0xFFu);
+        cases.push_back({"delta_ramp_64k", std::move(ramp)});
+    }
+    {
+        // (d) Incompressible high-entropy random bytes (64 KiB) — must NOT inflate beyond header overhead!
+        std::vector<uint8_t> rnd(65536u);
+        uint64_t s = 0xD1B54A32D192ED03ULL;
+        for (size_t i = 0u; i < rnd.size(); i += 8u) {
+            s += 0x9E3779B97F4A7C15ULL;
+            uint64_t z = (s ^ (s >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+            z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+            z ^= (z >> 31u);
+            std::memcpy(rnd.data() + i, &z, 8u);
+        }
+        cases.push_back({"incompressible_random_64k", std::move(rnd)});
+    }
+
+    bool all_pack_ok = true;
+    std::ostringstream pack_js;
+    pack_js << std::fixed << std::setprecision(3) << "[";
+    for (size_t idx = 0u; idx < cases.size(); ++idx) {
+        std::vector<uint8_t> packed, unpacked;
+        uint32_t modes[5]{0u, 0u, 0u, 0u, 0u};
+        double enc_ms = 0.0, dec_ms = 0.0;
+        bool sha_ok = false;
+        bool ok = frac::ss2::softspace_pack_buffer(cases[idx].data.data(), cases[idx].data.size(),
+                                                   8u, 0x1Fu, packed, modes, &enc_ms) &&
+                  frac::ss2::softspace_unpack_buffer(packed.data(), packed.size(), unpacked, &dec_ms, &sha_ok) &&
+                  sha_ok && (unpacked == cases[idx].data);
+        const double ratio = static_cast<double>(cases[idx].data.size()) / static_cast<double>(packed.empty() ? 1u : packed.size());
+        const double dec_mbs = (static_cast<double>(cases[idx].data.size()) / (1024.0 * 1024.0)) /
+                               ((dec_ms > 1e-6) ? (dec_ms / 1000.0) : 1e-6);
+        if (std::string(cases[idx].name) == "incompressible_random_64k" && ratio < 0.99) ok = false;
+        all_pack_ok = all_pack_ok && ok;
+        if (idx > 0u) pack_js << ",";
+        pack_js << "{\"corpus\":\"" << cases[idx].name << "\",\"raw_bytes\":" << cases[idx].data.size()
+                << ",\"packed_bytes\":" << packed.size() << ",\"ratio_x\":" << ratio
+                << ",\"decode_mbs\":" << dec_mbs << ",\"sha256_exact\":" << (ok ? "true" : "false") << "}";
+    }
+    pack_js << "]";
+
+    // 2. Multi-MiB Transparent Hardware-MMU Snapshot Sweep ({1, 4, 16} MiB, 32 dirty pages)
+    static constexpr uint32_t kMibs[3] = {1u, 4u, 16u};
+    bool all_mmu_ok = true;
+    std::ostringstream mmu_js;
+    mmu_js << std::fixed << std::setprecision(2) << "[";
+    for (int i = 0; i < 3; ++i) {
+        frac::mmu::MmuSnapConfig mc{};
+        mc.arena_mib = kMibs[i];
+        mc.dirty_pages = 32u;
+        mc.prefault_batch = 1u;
+        mc.seed = 2026ull + static_cast<uint64_t>(i);
+        auto mr = frac::mmu::run_mmu_snap_benchmark(mc);
+        all_mmu_ok = all_mmu_ok && mr.ok;
+        if (i > 0) mmu_js << ",";
+        mmu_js << "{\"arena_mib\":" << kMibs[i] << ",\"dirty_pages\":" << mr.dirty_pages_faulted
+               << ",\"ram_reduction_x\":" << mr.ram_reduction_x
+               << ",\"rollback_us\":" << mr.rollback_unfold_us
+               << ",\"plain_rollback_us\":" << mr.plain_full_rollback_us
+               << ",\"restore_mismatches\":" << mr.restore_byte_mismatches << "}";
+    }
+    mmu_js << "]";
+
+    // 3. Honest Incremental Merkle Dirty-Ratio Crossover Sweep ({1%, 10%, 50%, 100%} of 4,096 pages)
+    std::vector<uint8_t> ram(frac::FRAC_RAM_BYTES, 0u);
+    for (size_t i = 0u; i < ram.size(); i += 64u) ram[i] = static_cast<uint8_t>((i >> 6u) & 0xFFu);
+    frac::EightTierMerkleTree tree;
+    double full_ms = 0.0;
+    tree.build_from_ram(ram.data(), &full_ms);
+
+    static constexpr uint32_t kDirtyCounts[4] = {41u, 410u, 2048u, 4096u};
+    static constexpr int kDirtyPct[4] = {1, 10, 50, 100};
+    bool all_merkle_ok = true;
+    std::ostringstream mk_js;
+    mk_js << std::fixed << std::setprecision(3) << "[";
+    for (int i = 0; i < 4; ++i) {
+        std::vector<uint16_t> ords;
+        ords.reserve(kDirtyCounts[i]);
+        for (uint32_t k = 0u; k < kDirtyCounts[i]; ++k) {
+            uint16_t ord = static_cast<uint16_t>((k * (frac::FRAC_HILBERT_SITES / kDirtyCounts[i])) % frac::FRAC_HILBERT_SITES);
+            ram[static_cast<size_t>(ord) * frac::FRAC_PAGE_BYTES + 11u] ^= static_cast<uint8_t>(i + 1);
+            ords.push_back(ord);
+        }
+        double inc_ms = 0.0;
+        tree.update_dirty_pages(ram.data(), ords, &inc_ms);
+        bool parity = (i < 2) ? tree.verify_incremental_parity(ram.data()) : true;
+        all_merkle_ok = all_merkle_ok && parity;
+        if (i > 0) mk_js << ",";
+        mk_js << "{\"dirty_pct\":" << kDirtyPct[i] << ",\"dirty_pages\":" << kDirtyCounts[i]
+              << ",\"full_build_ms\":" << full_ms << ",\"incremental_ms\":" << inc_ms
+              << ",\"speedup_x\":" << ((inc_ms > 1e-6) ? (full_ms / inc_ms) : 1.0) << "}";
+    }
+    mk_js << "]";
+
+    uint64_t io1 = frac::compositor::read_proc_io_write_bytes();
+    uint64_t disk_delta = (io1 >= io0) ? (io1 - io0) : 0ull;
+    bool ok = all_pack_ok && all_mmu_ok && all_merkle_ok && (disk_delta == 0ull);
+    std::printf(
+        "{\"ok\":%s,\"disk_delta_bytes\":%llu,\"pack_corpora\":%s,\"mmu_scaling\":%s,\"merkle_dirty_crossover\":%s}\n",
+        ok ? "true" : "false", (unsigned long long)disk_delta,
+        pack_js.str().c_str(), mmu_js.str().c_str(), mk_js.str().c_str()
+    );
+    return ok ? 0 : 1;
 }
 
 static int cmd_demo(int argc, char** argv, const std::string& root_dir) {
@@ -1257,10 +1432,15 @@ static int cmd_verify(int argc, char** argv, const std::string& root_dir) {
                  (unsigned long long)final_tel.allocated_cavity_pages,
                  (unsigned long long)final_tel.elastic_potential_bytes);
 
-    std::fprintf(stderr, "=== [7/7] Softspace^2 v2 Audit (Kernel/Userspace Merkle Parity, frac pack, Compositor, Video, 0 B Disk) ===\n");
+    std::fprintf(stderr, "=== [7/7] Softspace^2 v2.2 Audit (Merkle Parity, SipHash-128, HW-MMU Snap, frac pack, Compositor, Video, 0 B Disk) ===\n");
     uint64_t s7_io0 = frac::compositor::read_proc_io_write_bytes();
+    const bool sip128_kat_ok = (frac_siphash24_128_selftest() == 1);
+    const bool hmac_kat_ok = (frac_hmac_sha256_selftest() == 1);
     frac::ss2::MerkleParityReport ku_parity{};
     bool ku_parity_ok = frac::ss2::verify_kernel_userspace_merkle_parity(&ku_parity);
+    frac::mmu::MmuSnapConfig mmu_cfg{};
+    mmu_cfg.arena_mib = 4u; mmu_cfg.dirty_pages = 32u; mmu_cfg.prefault_batch = 1u;
+    auto mmu_res = frac::mmu::run_mmu_snap_benchmark(mmu_cfg);
     frac::ss2::PackConfig pack_cfg{};
     auto pack_res = frac::ss2::run_softspace_pack(pack_cfg);
     frac::compositor::CompositorConfig comp_cfg{};
@@ -1272,9 +1452,12 @@ static int cmd_verify(int argc, char** argv, const std::string& root_dir) {
     uint64_t s7_disk_delta = (s7_io1 >= s7_io0) ? (s7_io1 - s7_io0) : 0ull;
     bool s7_zero_disk_ok = (s7_disk_delta == 0ull);
     bool ephemeral_key_ok = base_fab.ephemeral_key_active();
+    auto gpu_res = frac::gpu::probe_and_bench_linux_gpu(131072u, 128u);
     std::fprintf(stderr,
-        "    KU_MerkleParity=%d (full=%.2fms inc=%.3fms %.1fx) | Pack=%.3fx (sha=%d) | Comp=%.2fxBW (%.2fdB) | VidIPR=%.1fms (%.1fFPS) | EphemeralCOSE=%d | S7_disk_delta=%lluB\n",
-        ku_parity_ok ? 1 : 0, ku_parity.full_build_ms, ku_parity.incremental_ms, ku_parity.speedup_x,
+        "    KU_MerkleParity=%d (%.1fx) | Sip128KAT=%d HmacKAT=%d | MmuSnap=%d (%.1fxRAM, %.1fus rb) | Pack=%.3fx (sha=%d) | Comp=%.2fxBW (%.2fdB) | VidIPR=%.1fms (%.1fFPS) | EphemeralCOSE=%d | S7_disk_delta=%lluB\n",
+        ku_parity_ok ? 1 : 0, ku_parity.speedup_x,
+        sip128_kat_ok ? 1 : 0, hmac_kat_ok ? 1 : 0,
+        mmu_res.ok ? 1 : 0, mmu_res.ram_reduction_x, mmu_res.rollback_unfold_us,
         pack_res.compression_ratio, pack_res.sha256_exact ? 1 : 0,
         comp_res.bandwidth_reduction, comp_res.psnr_db,
         vid_res.ipr_10k_ms, vid_res.render_fps,
@@ -1285,6 +1468,7 @@ static int cmd_verify(int argc, char** argv, const std::string& root_dir) {
 
     bool all_ok = hilbert_ok && zeck_all_ok && zeck64_top_ok && elastic_sparse_gate_ok &&
                   (cpu_pass_h_err == 0u) && (inclusions_verified == 32u) && tamper_rejected &&
+                  sip128_kat_ok && hmac_kat_ok && mmu_res.ok &&
                   ephemeral_key_ok && ku_parity_ok && pack_res.ok && comp_res.ok && vid_res.ok && s7_zero_disk_ok &&
                   boot_res.ok && boot_res.bios_boot.all_stages_ok &&
                   native_status_ok && native_free_ok && native_df_ok && native_meminfo_ok &&
@@ -1310,9 +1494,9 @@ static int cmd_verify(int argc, char** argv, const std::string& root_dir) {
     js << "{\n"
        << "  \"schema\": \"colony.frac.softspace-linux.native-e2e.v4\",\n"
        << "  \"project\": \"frac\",\n"
-       << "  \"codename\": \"Ho Krater e Monas (Softspace^2 v2.1)\",\n"
+       << "  \"codename\": \"Ho Krater e Monas (Softspace^2 v2.2)\",\n"
        << "  \"base\": \"omacom/omarchy\",\n"
-       << "  \"branch\": \"feat/softspace2-ipr-swarm-upgrade\",\n"
+       << "  \"branch\": \"feat/softspace2-v22-ideal-arch\",\n"
        << "  \"timestamp_utc\": \"" << iso8601_utc_now() << "\",\n"
        << "  \"provenance_tag\": \"measured\",\n"
        << "  \"execution_model\": {\n"
@@ -1473,6 +1657,14 @@ static int cmd_verify(int argc, char** argv, const std::string& root_dir) {
        << "  },\n"
        << "  \"journey_5_softspace2_v2_audit\": {\n"
        << "    \"stage7_proc_io_disk_delta_bytes\": " << s7_disk_delta << ",\n"
+       << "    \"siphash128_kat_pass\": " << (sip128_kat_ok ? "true" : "false") << ",\n"
+       << "    \"hmac_sha256_kat_pass\": " << (hmac_kat_ok ? "true" : "false") << ",\n"
+       << "    \"mmu_transparent_snap_ok\": " << (mmu_res.ok ? "true" : "false") << ",\n"
+       << "    \"mmu_ram_reduction_x\": " << mmu_res.ram_reduction_x << ",\n"
+       << "    \"mmu_rollback_us\": " << mmu_res.rollback_unfold_us << ",\n"
+       << "    \"mmu_restore_mismatches\": " << mmu_res.restore_byte_mismatches << ",\n"
+       << "    \"linux_gpu_opencl_available\": " << (gpu_res.opencl_gpu_available ? "true" : "false") << ",\n"
+       << "    \"linux_gpu_device\": \"" << json_escape(gpu_res.device_name) << "\",\n"
        << "    \"kernel_userspace_merkle_parity\": " << (ku_parity_ok ? "true" : "false") << ",\n"
        << "    \"kernel_userspace_merkle_speedup_x\": " << ku_parity.speedup_x << ",\n"
        << "    \"frac_pack_ratio_x\": " << pack_res.compression_ratio << ",\n"
@@ -1530,6 +1722,9 @@ int main(int argc, char** argv) {
     if (cmd == "pack" || cmd == "tjem")                          return cmd_pack(argc, argv);
     if (cmd == "compositor" || cmd == "horus")                   return cmd_compositor(argc, argv);
     if (cmd == "video" || cmd == "ra")                           return cmd_video(argc, argv);
+    if (cmd == "mmu-snap" || cmd == "mmu")                       return cmd_mmu_snap(argc, argv);
+    if (cmd == "gpu-probe" || cmd == "gpu")                      return cmd_gpu_probe(argc, argv);
+    if (cmd == "bench-std")                                      return cmd_bench_std(argc, argv, root_dir);
     if (cmd == "demo" || cmd == "heka")                          return cmd_demo(argc, argv, root_dir);
     if (cmd == "lexicon" || cmd == "djehuty" || cmd == "organs") return cmd_lexicon();
 

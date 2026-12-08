@@ -133,6 +133,8 @@ struct OsPolicyParams {
     int         cmp_strategy_mask = 31;
     int         cmp_chunk_kb = 8;
     int         ipc_batch_blocks = 9;
+    int         ipc_auth_mode = 1;      // 0 = N4 Particle MAC32, 1 = Direct 128-bit SipHash-2-4-128 Boundary + XOR Quarantine
+    int         mmu_prefault_batch = 1; // 1, 2, or 4 pages unlocked per hardware-MMU write fault
     int         kv_branches = 5;
     int         merkle_incremental = 1;
     int         use_softspace = 1;
@@ -221,6 +223,8 @@ struct SwarmResult {
 
     // Strict Pure-Softspace audit gates
     bool        sha256_kat_pass = false;
+    bool        siphash128_kat_pass = false;
+    bool        hmac_sha256_kat_pass = false;
     bool        ephemeral_cose_key = false;
     bool        io_audit_available = false;
     uint64_t    external_disk_bytes_delta = 0;
@@ -236,6 +240,14 @@ struct SwarmResult {
     uint32_t    n3a_trit_verifications = 0;
     bool        history_unfold_to_mount_bit_exact = false;
     bool        policy_roundtrip_verified = false;
+    bool        mmu_transparent_snap_verified = false;
+    bool        mmu_uffd_wp_supported = false;
+    uint32_t    mmu_hardware_faults = 0;
+    double      mmu_ram_reduction_x = 1.0;
+    double      mmu_rollback_us = 0.0;
+    double      mmu_plain_rollback_us = 0.0;
+    bool        linux_gpu_opencl_available = false;
+    std::string linux_gpu_device_name;
     std::string policy_sha256;
     size_t      policy_bytes = 0;
     std::string ledger_json;
