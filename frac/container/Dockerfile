@@ -38,7 +38,7 @@ FROM ubuntu:24.04 AS runtime
 
 LABEL org.opencontainers.image.title="frac Pure-Softspace v2.0 Container Desktop" \
       org.opencontainers.image.description="Zero-disk Pure-Softspace v2.0 desktop with 8x8 N4/N2 XOR compositor, 1080p orbital video renderer, and 4-pane WebGPU portal" \
-      org.opencontainers.image.source="https://github.com/colony-technology/frac" \
+      org.opencontainers.image.source="https://github.com/colonytech/frac" \
       io.colony.frac.runtime-contract="--read-only --tmpfs /run/frac:rw,nosuid,size=2g"
 
 ENV DEBIAN_FRONTEND=noninteractive \
