@@ -817,6 +817,135 @@ static inline size_t frac_n4_hist_unfold_all(FracN4Slab *cur, FracXorHistory *h)
     return steps;
 }
 
+/* ---- P2/P3 Resolved 144-Sphere Mordell-Zeckendorf Pathway Cache (`frac llm`) ---- */
+
+#define FRAC_SPHERE144_NODES 144u
+
+typedef struct FracPathwayCacheEntry {
+    uint64_t       query_key;
+    uint16_t       node_idx;       /* 0..143 (12x12 Mordell CRT Fin 3 x Fin 4) */
+    uint16_t       zeck10_mask;    /* 10-bit non-consecutive Fibonacci mask */
+    uint8_t        mobius_w1;      /* 0=orientable, 1=Z/2Z Mobius double cover */
+    uint8_t        valid;
+    uint16_t       reserved;
+    FracParticle16 daat_carrier;   /* Pass-H N3a=VERIFIED carrier binding entry */
+    float          program32[32];  /* Resolved compact P2/P3 pathway vector (128 B) */
+} FracPathwayCacheEntry;
+
+typedef struct FracSphere144Cache {
+    FracPathwayCacheEntry slots[FRAC_SPHERE144_NODES];
+    uint64_t              hits;
+    uint64_t              misses;
+    uint64_t              tamper_rejections;
+    uint64_t              storage_bytes_bypassed;
+} FracSphere144Cache;
+
+static inline uint16_t frac_zeckendorf10_encode(uint32_t v) {
+    static const uint32_t fib10[10] = { 1u, 2u, 3u, 5u, 8u, 13u, 21u, 34u, 55u, 89u };
+    uint32_t rem = (v < FRAC_SPHERE144_NODES) ? v : (v % FRAC_SPHERE144_NODES);
+    uint16_t mask = 0u;
+    int i;
+    for (i = 9; i >= 0; --i) {
+        if (rem >= fib10[i]) {
+            mask = (uint16_t)(mask | (uint16_t)(1u << (unsigned)i));
+            rem -= fib10[i];
+        }
+    }
+    return mask;
+}
+
+static inline uint16_t frac_sphere144_node_index(uint64_t query_key) {
+    uint64_t z = query_key ^ 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+    z ^= (z >> 31u);
+    return (uint16_t)(z % (uint64_t)FRAC_SPHERE144_NODES);
+}
+
+static inline uint64_t frac_pathway_entry_digest56(uint64_t query_key, uint16_t node_idx,
+                                                   uint16_t zeck10, uint8_t mobius_w1,
+                                                   const float program32[32]) {
+    uint32_t h0 = (uint32_t)(query_key & 0xFFFFFFFFULL) ^ ((uint32_t)node_idx << 16u) ^ zeck10;
+    uint32_t h1 = (uint32_t)(query_key >> 32u) ^ ((uint32_t)mobius_w1 * 0x9E3779B9u);
+    uint32_t i;
+    for (i = 0u; i < 32u; ++i) {
+        uint32_t u = frac_n4_f32_to_u32(program32[i]);
+        h0 = frac_n4_mac32_keyed(h0, u, h1, i, FRAC_N4_MAC_KEY);
+        h1 ^= frac_n4_rotl32(u + i * 0x85EBCA6Bu, 7u);
+    }
+    return ((uint64_t)h0) | (((uint64_t)(h1 & 0x00FFFFFFu)) << 32u);
+}
+
+static inline void frac_sphere144_cache_init(FracSphere144Cache *c) {
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+}
+
+static inline int frac_sphere144_cache_put(FracSphere144Cache *c, uint64_t query_key,
+                                           uint8_t mobius_w1, const float program32[32]) {
+    uint16_t node, zmask;
+    FracPathwayCacheEntry *e;
+    uint64_t d56;
+    if (!c || !program32) return 0;
+    node = frac_sphere144_node_index(query_key);
+    zmask = frac_zeckendorf10_encode(node);
+    if ((zmask & (uint16_t)(zmask << 1u)) != 0u) return 0;
+    e = &c->slots[node];
+    e->query_key = query_key;
+    e->node_idx = node;
+    e->zeck10_mask = zmask;
+    e->mobius_w1 = (uint8_t)(mobius_w1 & 1u);
+    e->valid = 1u;
+    e->reserved = 0u;
+    memcpy(e->program32, program32, 32u * sizeof(float));
+    d56 = frac_pathway_entry_digest56(query_key, node, zmask, e->mobius_w1, e->program32);
+    e->daat_carrier = frac_n4_enc_particle56(d56, FRAC_N3A_PROV_VERIFIED, (uint32_t)node);
+    return 1;
+}
+
+static inline int frac_sphere144_cache_lookup(FracSphere144Cache *c, uint64_t query_key,
+                                              float out_program32[32], uint16_t *out_node,
+                                              uint16_t *out_zeck10, uint64_t active_slice_bytes) {
+    uint16_t node;
+    const FracPathwayCacheEntry *e;
+    uint64_t expected_d56, stored_d56;
+    uint32_t m0, m1, m2, lo32, hi24;
+    if (!c) return 0;
+    node = frac_sphere144_node_index(query_key);
+    e = &c->slots[node];
+    if (!e->valid || e->query_key != query_key || e->node_idx != node) {
+        c->misses++;
+        return 0;
+    }
+    if ((e->zeck10_mask & (uint16_t)(e->zeck10_mask << 1u)) != 0u) {
+        c->tamper_rejections++;
+        return 0;
+    }
+    if (!frac_n4_verify_particle_mac(e->daat_carrier, (uint32_t)node) ||
+        (((e->daat_carrier.c2 >> 10u) & 3u) != FRAC_N3A_PROV_VERIFIED)) {
+        c->tamper_rejections++;
+        return 0;
+    }
+    m0 = e->daat_carrier.c0 & 0x007FFFFFu;
+    m1 = e->daat_carrier.c1 & 0x007FFFFFu;
+    m2 = e->daat_carrier.c2 & 0x007FFFFFu;
+    lo32 = (m0 | (m1 << 23u)) ^ ((uint32_t)node * 2654435761u + 0x9E3779B9u);
+    hi24 = (((m1 >> 9u) | ((m2 & 0x3FFu) << 14u)) ^ ((uint32_t)node * 2246822519u + 0x85EBCA6Bu)) & 0xFFFFFFu;
+    stored_d56 = ((uint64_t)lo32) | (((uint64_t)hi24) << 32u);
+    expected_d56 = frac_pathway_entry_digest56(e->query_key, e->node_idx, e->zeck10_mask,
+                                               e->mobius_w1, e->program32);
+    if (stored_d56 != expected_d56) {
+        c->tamper_rejections++;
+        return 0;
+    }
+    if (out_program32) memcpy(out_program32, e->program32, 32u * sizeof(float));
+    if (out_node) *out_node = e->node_idx;
+    if (out_zeck10) *out_zeck10 = e->zeck10_mask;
+    c->hits++;
+    c->storage_bytes_bypassed += active_slice_bytes;
+    return 1;
+}
+
 #ifdef __cplusplus
 }
 #endif

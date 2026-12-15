@@ -4,6 +4,9 @@
 # ============================================================================
 
 UNAME_S := $(shell uname -s)
+BUILD_DIR    := frac/build
+WORKLOAD_DIR := $(BUILD_DIR)/workloads
+ENGINE       := $(BUILD_DIR)/frac-engine
 
 ifeq ($(UNAME_S),Darwin)
 CC        ?= clang
@@ -21,10 +24,6 @@ endif
 
 CFLAGS   := -O3 -std=c11 $(OMP_FLAGS) -Wall -Wextra -Werror -Ifrac/include
 CXXFLAGS := -O3 -std=c++17 $(OMP_FLAGS) -Wall -Wextra -Werror -Ifrac/include
-
-BUILD_DIR    := frac/build
-WORKLOAD_DIR := $(BUILD_DIR)/workloads
-ENGINE       := $(BUILD_DIR)/frac-engine
 
 COMMON_OBJS := \
 	$(BUILD_DIR)/frac_cavity.o \
@@ -59,7 +58,7 @@ $(BUILD_DIR)/frac_native_runtime.o: frac/src/frac_native_runtime.cpp frac/includ
 $(BUILD_DIR)/frac_compositor.o: frac/src/frac_compositor.cpp frac/include/frac_compositor.h frac/include/frac_cavity.h frac/include/frac_sha256.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/frac_mmu_snap.o: frac/src/frac_mmu_snap.cpp frac/include/frac_mmu_snap.h frac/include/frac_cavity.h frac/include/frac_crypto128.h frac/include/frac_sha256.h | $(BUILD_DIR)
+$(BUILD_DIR)/frac_mmu_snap.o: frac/src/frac_mmu_snap.cpp frac/include/frac_mmu_snap.h frac/include/frac_cavity.h frac/include/frac_crypto128.h frac/include/frac_n4_slab.h frac/include/frac_sha256.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/frac_gpu_probe.o: frac/src/frac_gpu_probe.cpp frac/include/frac_gpu_probe.h | $(BUILD_DIR)
@@ -68,7 +67,7 @@ $(BUILD_DIR)/frac_gpu_probe.o: frac/src/frac_gpu_probe.cpp frac/include/frac_gpu
 $(BUILD_DIR)/frac_softspace2.o: frac/src/frac_softspace2.cpp frac/include/frac_softspace2.h frac/include/frac_n4_slab.h frac/include/frac_merkle_canonical.h frac/include/frac_crypto128.h frac/include/frac_mmu_snap.h frac/include/frac_gpu_probe.h frac/include/frac_cavity.h frac/include/frac_sha256.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/frac_main.o: frac/src/frac_main.cpp frac/include/frac_native_runtime.h frac/include/frac_cavity.h frac/include/frac_compositor.h frac/include/frac_crypto128.h frac/include/frac_mmu_snap.h frac/include/frac_gpu_probe.h frac/include/frac_softspace2.h | $(BUILD_DIR)
+$(BUILD_DIR)/frac_main.o: frac/src/frac_main.cpp frac/include/frac_native_runtime.h frac/include/frac_cavity.h frac/include/frac_compositor.h frac/include/frac_crypto128.h frac/include/frac_mmu_snap.h frac/include/frac_n4_slab.h frac/include/frac_gpu_probe.h frac/include/frac_softspace2.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/frac_metal_cavity.o: frac/src/frac_metal_cavity.mm frac/include/frac_cavity.h frac/include/frac_pass_h_tables.h | $(BUILD_DIR)

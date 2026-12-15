@@ -263,6 +263,26 @@ bool load_verified_os_policy(
     uint32_t* prov_trit_out = nullptr
 );
 
+// ----------------------------------------------------------------------------
+// 4. P2/P3 Resolved 144-Sphere Pathway Cache & IMP-9 224 B Seal Self-Audit
+// ----------------------------------------------------------------------------
+
+struct PathwayCacheAuditReport {
+    bool     ok = false;
+    uint32_t zeckendorf_nodes_verified = 0u;
+    uint32_t cache_hits = 0u;
+    uint32_t cache_misses = 0u;
+    bool     unseen_query_refused = false;
+    bool     carrier_tamper_rejected = false;
+    bool     payload_tamper_rejected = false;
+    bool     seal224_o_changed_exact = false;
+    bool     seal224_undo_memcmp_zero = false;
+    uint32_t seal224_tamper_caught = 0u;
+    uint64_t storage_bytes_bypassed = 0ull;
+};
+
+bool verify_sphere144_pathway_cache_and_seal224(PathwayCacheAuditReport* report_out = nullptr);
+
 } // namespace ss2
 } // namespace frac
 

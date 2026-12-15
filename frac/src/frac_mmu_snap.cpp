@@ -2,6 +2,7 @@
 
 #include "frac_cavity.h"
 #include "frac_crypto128.h"
+#include "frac_n4_slab.h"
 #include "frac_sha256.h"
 
 #include <algorithm>
@@ -36,6 +37,7 @@ static constexpr size_t kMaxArenas = 64u;
 struct MmuArenaHandle {
     uint8_t* arena = nullptr;
     size_t arena_bytes = 0u;
+    size_t hw_page_bytes = kPageBytes;
     uint32_t num_pages = 0u;
     uint32_t prefault_batch = 1u;
     bool armed = false;
@@ -61,6 +63,7 @@ ArenaSlotEntry g_slots[kMaxArenas];
 std::mutex g_reg_mu;
 bool g_handler_installed = false;
 struct sigaction g_prev_sigsegv{};
+struct sigaction g_prev_sigbus{};
 
 void sigsegv_mmu_handler(int sig, siginfo_t* si, void* uctx) {
     if (si != nullptr && si->si_addr != nullptr) {
@@ -73,7 +76,8 @@ void sigsegv_mmu_handler(int sig, siginfo_t* si, void* uctx) {
                 MmuArenaHandle* h = g_slots[i].handle.load(std::memory_order_acquire);
                 if (h != nullptr && h->arena != nullptr) {
                     const uint32_t pg = static_cast<uint32_t>((addr - lo) >> 12u);
-                    const uint32_t batch = h->prefault_batch;
+                    const uint32_t hw_unit = static_cast<uint32_t>(std::max<size_t>(1u, h->hw_page_bytes / kPageBytes));
+                    const uint32_t batch = ((h->prefault_batch + hw_unit - 1u) / hw_unit) * hw_unit;
                     const uint32_t b0 = (pg / batch) * batch;
                     const uint32_t b1 = (b0 + batch < h->num_pages) ? (b0 + batch) : h->num_pages;
                     h->hw_faults.fetch_add(1u, std::memory_order_relaxed);
@@ -98,18 +102,19 @@ void sigsegv_mmu_handler(int sig, siginfo_t* si, void* uctx) {
             }
         }
     }
-    // Not a managed Softspace MMU page: chain cleanly to prior SIGSEGV handler.
-    if (g_prev_sigsegv.sa_flags & SA_SIGINFO) {
-        if (g_prev_sigsegv.sa_sigaction != nullptr) {
-            g_prev_sigsegv.sa_sigaction(sig, si, uctx);
+    // Not a managed Softspace MMU page: chain cleanly to prior signal handler.
+    const struct sigaction& prev = (sig == SIGBUS) ? g_prev_sigbus : g_prev_sigsegv;
+    if (prev.sa_flags & SA_SIGINFO) {
+        if (prev.sa_sigaction != nullptr) {
+            prev.sa_sigaction(sig, si, uctx);
             return;
         }
-    } else if (g_prev_sigsegv.sa_handler != SIG_DFL && g_prev_sigsegv.sa_handler != SIG_IGN) {
-        g_prev_sigsegv.sa_handler(sig);
+    } else if (prev.sa_handler != SIG_DFL && prev.sa_handler != SIG_IGN) {
+        prev.sa_handler(sig);
         return;
     }
-    std::signal(SIGSEGV, SIG_DFL);
-    std::raise(SIGSEGV);
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
 }
 
 void ensure_sigsegv_handler_installed() {
@@ -119,7 +124,9 @@ void ensure_sigsegv_handler_installed() {
     sa.sa_sigaction = sigsegv_mmu_handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
-    if (::sigaction(SIGSEGV, &sa, &g_prev_sigsegv) == 0) {
+    const bool ok_segv = (::sigaction(SIGSEGV, &sa, &g_prev_sigsegv) == 0);
+    const bool ok_bus  = (::sigaction(SIGBUS, &sa, &g_prev_sigbus) == 0);
+    if (ok_segv && ok_bus) {
         g_handler_installed = true;
     }
 }
@@ -193,6 +200,12 @@ MmuArenaHandle* mmu_arena_create(uint32_t num_pages, uint32_t prefault_batch) {
     ensure_sigsegv_handler_installed();
 
     auto* h = new MmuArenaHandle();
+    const long sys_pg = ::sysconf(_SC_PAGESIZE);
+    h->hw_page_bytes = (sys_pg >= static_cast<long>(kPageBytes))
+                           ? static_cast<size_t>(sys_pg)
+                           : kPageBytes;
+    const uint32_t hw_unit = static_cast<uint32_t>(std::max<size_t>(1u, h->hw_page_bytes / kPageBytes));
+    num_pages = ((num_pages + hw_unit - 1u) / hw_unit) * hw_unit;
     h->num_pages = num_pages;
     h->prefault_batch = prefault_batch;
     h->arena_bytes = static_cast<size_t>(num_pages) * kPageBytes;
@@ -272,11 +285,12 @@ bool mmu_arena_begin_epoch(MmuArenaHandle* h) {
         h->armed = true;
         return true;
     }
-    // Fast O(dirty) re-arm: only pages unlocked in the prior epoch need PROT_READ!
+    // Fast O(dirty) re-arm: only hardware pages unlocked in the prior epoch need PROT_READ!
     for (uint32_t s = 0u; s < prev; ++s) {
         const uint32_t p = h->dirty_list[s];
         h->dirty_flags[p].store(0u, std::memory_order_relaxed);
-        if (::mprotect(h->arena + static_cast<size_t>(p) * kPageBytes, kPageBytes, PROT_READ) != 0) {
+        const size_t off = (static_cast<size_t>(p) * kPageBytes) & ~(h->hw_page_bytes - 1u);
+        if (::mprotect(h->arena + off, h->hw_page_bytes, PROT_READ) != 0) {
             return false;
         }
     }
@@ -370,11 +384,246 @@ uint64_t mmu_arena_rollback_exact(MmuArenaHandle* h, const uint8_t key16[16],
     } else {
         for (uint32_t s = 0u; s < dc; ++s) {
             const uint32_t p = h->dirty_list[s];
-            (void)::mprotect(h->arena + static_cast<size_t>(p) * kPageBytes, kPageBytes, PROT_READ);
+            const size_t off = (static_cast<size_t>(p) * kPageBytes) & ~(h->hw_page_bytes - 1u);
+            (void)::mprotect(h->arena + off, h->hw_page_bytes, PROT_READ);
         }
     }
     h->dirty_count.store(0u, std::memory_order_release);
     h->hw_faults.store(0u, std::memory_order_release);
+    return mismatches;
+}
+
+// ----------------------------------------------------------------------------
+// IMP-9: O(changed) Additive-PRF 224 B Incremental Page-Seal Implementation
+// ----------------------------------------------------------------------------
+
+namespace {
+
+inline void le32_put(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+inline uint32_t le32_get(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8u) |
+           (static_cast<uint32_t>(p[2]) << 16u) |
+           (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+inline void page_prf128(const uint8_t key16[16], uint32_t page_idx, const uint8_t* page4k,
+                        uint64_t* out_lo, uint64_t* out_hi) {
+    uint8_t p_mac[16];
+    frac_siphash24_128(key16, page4k, kPageBytes, p_mac);
+    uint8_t msg[24];
+    frac_c128_le64_store(msg, static_cast<uint64_t>(page_idx));
+    std::memcpy(msg + 8u, p_mac, 16u);
+    uint8_t term[16];
+    frac_siphash24_128(key16, msg, sizeof(msg), term);
+    *out_lo = frac_c128_le64_load(term);
+    *out_hi = frac_c128_le64_load(term + 8u);
+}
+
+void build_seal224_bytes(const uint8_t key16[16], uint32_t domain, uint32_t epoch,
+                         uint32_t num_pages, uint64_t sum_lo, uint64_t sum_hi,
+                         uint8_t out224[kSeal224Bytes]) {
+    // 1. 64 B 4-carrier Pass-H header (N3a trit = VERIFIED = 2, ARX MAC32 + 11-bit parity)
+    uint8_t hmsg[32];
+    frac_c128_le64_store(hmsg + 0u, sum_lo);
+    frac_c128_le64_store(hmsg + 8u, sum_hi);
+    frac_c128_le64_store(hmsg + 16u, static_cast<uint64_t>(num_pages) * kPageBytes);
+    frac_c128_le64_store(hmsg + 24u, static_cast<uint64_t>(domain) | (static_cast<uint64_t>(epoch) << 32u));
+    uint8_t htag[16];
+    frac_siphash24_128(key16, hmsg, sizeof(hmsg), htag);
+    const uint64_t t0 = frac_c128_le64_load(htag);
+    const uint64_t t1 = frac_c128_le64_load(htag + 8u);
+    const uint64_t m56 = (1ULL << 56u) - 1ULL;
+    const uint64_t total_bytes = static_cast<uint64_t>(num_pages) * kPageBytes;
+    const uint64_t bits[4] = {
+        (total_bytes & 0xFFFFFFFFULL) | (static_cast<uint64_t>(domain & 0xFFFFFFu) << 32u),
+        static_cast<uint64_t>(domain >> 24u) | (static_cast<uint64_t>(epoch) << 8u) | ((t0 & 0xFFFFULL) << 40u),
+        ((t0 >> 16u) | (t1 << 48u)) & m56,
+        t1 >> 8u
+    };
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        const FracParticle16 hc = frac_n4_enc_particle56(bits[j], FRAC_N3A_PROV_VERIFIED, j);
+        le32_put(out224 + j * 16u + 0u, hc.c0);
+        le32_put(out224 + j * 16u + 4u, hc.c1);
+        le32_put(out224 + j * 16u + 8u, hc.c2);
+        le32_put(out224 + j * 16u + 12u, hc.c3);
+    }
+
+    // 2. 160 B HWM1-ORACLE ("HWMO") envelope over the 64 B Pass-H header + world root
+    uint8_t* env = out224 + 64u;
+    std::memset(env, 0, 160u);
+    le32_put(env + 0u, 0x4F4D5748u); // "HWMO" LE
+    le32_put(env + 4u, domain);
+    frac_c128_le64_store(env + 8u, static_cast<uint64_t>(epoch));
+
+    uint8_t wr_in[88];
+    std::memcpy(wr_in, out224, 64u);
+    frac_c128_le64_store(wr_in + 64u, sum_lo);
+    frac_c128_le64_store(wr_in + 72u, sum_hi);
+    frac_c128_le64_store(wr_in + 80u, total_bytes);
+    uint8_t world_root[32];
+    frac_sha256_oneshot(wr_in, sizeof(wr_in), world_root);
+
+    uint8_t dk_in[36];
+    std::memcpy(dk_in, "DKCH", 4u);
+    std::memcpy(dk_in + 4u, world_root, 32u);
+    uint8_t dk_chain[32];
+    frac_sha256_oneshot(dk_in, sizeof(dk_in), dk_chain);
+
+    uint8_t dom_b[4];
+    le32_put(dom_b, domain);
+    uint8_t prev_hash[32];
+    frac_sha256_oneshot(dom_b, sizeof(dom_b), prev_hash);
+
+    uint8_t hdr_sha[32];
+    frac_sha256_oneshot(out224, 64u, hdr_sha);
+
+    std::memcpy(env + 16u, dk_chain, 32u);
+    std::memcpy(env + 48u, prev_hash, 32u);
+    std::memcpy(env + 80u, world_root, 32u);
+    std::memcpy(env + 112u, hdr_sha, 32u);
+
+    uint8_t sip_tag[16];
+    frac_siphash24_128(key16, env, 144u, sip_tag);
+    std::memcpy(env + 144u, sip_tag, 16u);
+}
+
+bool ct_eq_bytes(const uint8_t* a, const uint8_t* b, size_t n) {
+    uint8_t diff = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+    }
+    return diff == 0u;
+}
+
+} // namespace
+
+bool mmu_arena_seal224_init(MmuArenaHandle* h, const uint8_t key16[16], PageSeal224* out_seal) {
+    if (!h || !h->arena || !key16 || !out_seal) return false;
+    uint64_t lo = 0ull, hi = 0ull;
+    for (uint32_t p = 0u; p < h->num_pages; ++p) {
+        uint64_t tlo = 0ull, thi = 0ull;
+        page_prf128(key16, p, h->arena + static_cast<size_t>(p) * kPageBytes, &tlo, &thi);
+        lo += tlo;
+        hi += thi;
+    }
+    out_seal->sum_lo = lo;
+    out_seal->sum_hi = hi;
+    out_seal->epoch = 0u;
+    out_seal->dirty_pages = 0u;
+    out_seal->domain = 0x46524D4Du;
+    build_seal224_bytes(key16, out_seal->domain, out_seal->epoch, h->num_pages, lo, hi, out_seal->bytes);
+    return true;
+}
+
+uint32_t mmu_arena_seal224_commit_dirty(MmuArenaHandle* h, const uint8_t key16[16], PageSeal224* io_seal) {
+    if (!h || !h->arena || !key16 || !io_seal) return 0u;
+    const uint32_t dc = std::min(h->dirty_count.load(std::memory_order_acquire), h->num_pages);
+    uint64_t lo = io_seal->sum_lo;
+    uint64_t hi = io_seal->sum_hi;
+    // True O(changed): subtract old PRF and add new PRF strictly for MMU-faulted dirty pages!
+    for (uint32_t s = 0u; s < dc; ++s) {
+        const uint32_t p = h->dirty_list[s];
+        const uint8_t* old_pg = h->saved_base_pool + static_cast<size_t>(s) * kPageBytes;
+        const uint8_t* new_pg = h->arena + static_cast<size_t>(p) * kPageBytes;
+        uint64_t olo = 0ull, ohi = 0ull, nlo = 0ull, nhi = 0ull;
+        page_prf128(key16, p, old_pg, &olo, &ohi);
+        page_prf128(key16, p, new_pg, &nlo, &nhi);
+        lo = (lo - olo) + nlo;
+        hi = (hi - ohi) + nhi;
+    }
+    io_seal->sum_lo = lo;
+    io_seal->sum_hi = hi;
+    io_seal->epoch += 1u;
+    io_seal->dirty_pages = dc;
+    build_seal224_bytes(key16, io_seal->domain, io_seal->epoch, h->num_pages, lo, hi, io_seal->bytes);
+    return dc;
+}
+
+bool mmu_arena_seal224_verify(const MmuArenaHandle* h, const uint8_t key16[16], const PageSeal224& seal) {
+    if (!h || !h->arena || !key16) return false;
+    // 1. Audit all 4 Pass-H header carriers fail-closed
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        FracParticle16 hc{};
+        hc.c0 = le32_get(seal.bytes + j * 16u + 0u);
+        hc.c1 = le32_get(seal.bytes + j * 16u + 4u);
+        hc.c2 = le32_get(seal.bytes + j * 16u + 8u);
+        hc.c3 = le32_get(seal.bytes + j * 16u + 12u);
+        if (!frac_n4_verify_particle_mac(hc, j)) return false;
+        if (((hc.c2 >> 10u) & 3u) != FRAC_N3A_PROV_VERIFIED) return false;
+    }
+    // 2. Recompute full-arena additive PRF sum & verify entire 224 B seal in constant time
+    uint64_t lo = 0ull, hi = 0ull;
+    for (uint32_t p = 0u; p < h->num_pages; ++p) {
+        uint64_t tlo = 0ull, thi = 0ull;
+        page_prf128(key16, p, h->arena + static_cast<size_t>(p) * kPageBytes, &tlo, &thi);
+        lo += tlo;
+        hi += thi;
+    }
+    if (lo != seal.sum_lo || hi != seal.sum_hi) return false;
+    uint8_t expected[kSeal224Bytes];
+    build_seal224_bytes(key16, seal.domain, seal.epoch, h->num_pages, lo, hi, expected);
+    return ct_eq_bytes(seal.bytes, expected, kSeal224Bytes);
+}
+
+uint64_t mmu_arena_seal224_undo_exact(MmuArenaHandle* h, const uint8_t key16[16],
+                                      const PageSeal224& expected_commit_seal,
+                                      PageSeal224* restored_seal_out, bool* seal_ok) {
+    if (seal_ok) *seal_ok = false;
+    if (!h || !h->arena || !key16) return 1ull;
+    // Fail-closed: check 224 B commit seal before unfolding any page
+    if (!mmu_arena_seal224_verify(h, key16, expected_commit_seal)) {
+        return 1ull;
+    }
+    if (seal_ok) *seal_ok = true;
+    const uint32_t dc = std::min(h->dirty_count.load(std::memory_order_acquire), h->num_pages);
+    uint64_t lo = expected_commit_seal.sum_lo;
+    uint64_t hi = expected_commit_seal.sum_hi;
+    uint64_t mismatches = 0ull;
+    for (uint32_t s = 0u; s < dc; ++s) {
+        const uint32_t p = h->dirty_list[s];
+        uint8_t* act_u8 = h->arena + static_cast<size_t>(p) * kPageBytes;
+        const uint8_t* base_u8 = h->saved_base_pool + static_cast<size_t>(s) * kPageBytes;
+        uint64_t mlo = 0ull, mhi = 0ull, rlo = 0ull, rhi = 0ull;
+        page_prf128(key16, p, act_u8, &mlo, &mhi);
+        uint64_t* act = reinterpret_cast<uint64_t*>(act_u8);
+        const uint64_t* delta = reinterpret_cast<const uint64_t*>(h->xor_delta_pool + static_cast<size_t>(s) * kPageBytes);
+        const uint64_t* base = reinterpret_cast<const uint64_t*>(base_u8);
+        for (size_t w = 0u; w < kPageBytes / 8u; ++w) {
+            act[w] ^= delta[w];
+            if (act[w] != base[w]) mismatches++;
+        }
+        page_prf128(key16, p, act_u8, &rlo, &rhi);
+        lo = (lo - mlo) + rlo;
+        hi = (hi - mhi) + rhi;
+        h->dirty_flags[p].store(0u, std::memory_order_relaxed);
+    }
+    if (dc >= 4u) {
+        (void)::mprotect(h->arena, h->arena_bytes, PROT_READ);
+    } else {
+        for (uint32_t s = 0u; s < dc; ++s) {
+            const uint32_t p = h->dirty_list[s];
+            const size_t off = (static_cast<size_t>(p) * kPageBytes) & ~(h->hw_page_bytes - 1u);
+            (void)::mprotect(h->arena + off, h->hw_page_bytes, PROT_READ);
+        }
+    }
+    h->dirty_count.store(0u, std::memory_order_release);
+    h->hw_faults.store(0u, std::memory_order_release);
+    if (restored_seal_out) {
+        restored_seal_out->sum_lo = lo;
+        restored_seal_out->sum_hi = hi;
+        restored_seal_out->epoch = expected_commit_seal.epoch > 0u ? (expected_commit_seal.epoch - 1u) : 0u;
+        restored_seal_out->dirty_pages = 0u;
+        restored_seal_out->domain = expected_commit_seal.domain;
+        build_seal224_bytes(key16, restored_seal_out->domain, restored_seal_out->epoch,
+                            h->num_pages, lo, hi, restored_seal_out->bytes);
+    }
     return mismatches;
 }
 
@@ -420,6 +669,10 @@ MmuSnapResult run_mmu_snap_benchmark(const MmuSnapConfig& cfg) {
     uint8_t key16[16];
     fill_ephemeral_key16(key16, cfg.seed);
 
+    // IMP-9: Establish baseline 224 B additive-PRF page seal at epoch 0 before arming writes.
+    PageSeal224 seal_e0{};
+    (void)mmu_arena_seal224_init(arena, key16, &seal_e0);
+
     bool io0_ok = false, io1_ok = false;
     const uint64_t io0 = read_proc_io_write_bytes(&io0_ok);
 
@@ -447,10 +700,12 @@ MmuSnapResult run_mmu_snap_benchmark(const MmuSnapConfig& cfg) {
     r.dirty_pages_faulted = mmu_arena_dirty_count(arena);
     r.hardware_faults = mmu_arena_fault_count(arena);
 
-    // Seal sparse XOR deltas with 128-bit SipHash-2-4-128 + O(dirty * 8) incremental Merkle update.
+    // Seal sparse XOR deltas with 128-bit SipHash-2-4-128 + O(changed) 224 B page seal + Merkle.
     uint8_t tag16[16];
+    PageSeal224 seal_e1 = seal_e0;
     auto t2 = std::chrono::steady_clock::now();
     (void)mmu_arena_seal_deltas_sip128(arena, key16, tag16);
+    (void)mmu_arena_seal224_commit_dirty(arena, key16, &seal_e1);
     std::vector<uint16_t> merkle_dirty;
     merkle_dirty.reserve(r.dirty_pages_faulted);
     for (uint32_t s = 0u; s < r.dirty_pages_faulted; ++s) {
@@ -467,6 +722,40 @@ MmuSnapResult run_mmu_snap_benchmark(const MmuSnapConfig& cfg) {
     r.merkle_root_hex = merkle.root_hex();
     r.sip128_tag_hex = bytes_to_hex(tag16, 16u);
 
+    // Verify O(changed) 224 B seal matches full-arena recompute bit-for-bit + 1,792/1,792 single-bit tamper rejection!
+    r.seal224_bytes = static_cast<uint32_t>(kSeal224Bytes);
+    r.seal224_o_changed_exact = mmu_arena_seal224_verify(arena, key16, seal_e1);
+    uint8_t seal_sha[32];
+    frac_sha256_oneshot(seal_e1.bytes, kSeal224Bytes, seal_sha);
+    r.seal224_sha256_hex = bytes_to_hex(seal_sha, 32u);
+
+    uint32_t caught_224 = 0u;
+    PageSeal224 tampered = seal_e1;
+    for (size_t bi = 0u; bi < kSeal224Bytes; ++bi) {
+        for (uint32_t bit = 0u; bit < 8u; ++bit) {
+            const uint8_t mask = static_cast<uint8_t>(1u << bit);
+            tampered.bytes[bi] ^= mask;
+            // Fast check against expected Pass-H carrier + SipHash oracle + constant-time equality
+            uint8_t check_exp[kSeal224Bytes];
+            build_seal224_bytes(key16, tampered.domain, tampered.epoch, arena->num_pages,
+                                tampered.sum_lo, tampered.sum_hi, check_exp);
+            bool hdr_ok = true;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                FracParticle16 hc{};
+                hc.c0 = le32_get(tampered.bytes + j * 16u + 0u);
+                hc.c1 = le32_get(tampered.bytes + j * 16u + 4u);
+                hc.c2 = le32_get(tampered.bytes + j * 16u + 8u);
+                hc.c3 = le32_get(tampered.bytes + j * 16u + 12u);
+                if (!frac_n4_verify_particle_mac(hc, j)) hdr_ok = false;
+            }
+            if (!hdr_ok || !ct_eq_bytes(tampered.bytes, check_exp, kSeal224Bytes)) {
+                caught_224++;
+            }
+            tampered.bytes[bi] ^= mask;
+        }
+    }
+    r.seal224_tamper_caught = caught_224;
+
     // Negative control: flip 1 bit in XOR delta pool and verify SipHash-2-4-128 rejects fail-closed!
     arena->xor_delta_pool[13u] ^= 0x01u;
     bool neg_mac_ok = true;
@@ -474,12 +763,16 @@ MmuSnapResult run_mmu_snap_benchmark(const MmuSnapConfig& cfg) {
     r.sip128_tamper_rejected = !neg_mac_ok;
     arena->xor_delta_pool[13u] ^= 0x01u; // restore clean delta
 
-    // Real O(dirty) bit-exact XOR rollback over the live mmap process heap.
+    // Real O(dirty) bit-exact XOR rollback + 224 B incremental page-seal undo over live mmap heap.
     bool real_mac_ok = false;
+    PageSeal224 seal_restored{};
     auto t4 = std::chrono::steady_clock::now();
-    const uint64_t rb_mm = mmu_arena_rollback_exact(arena, key16, tag16, &real_mac_ok);
+    const uint64_t rb_mm = mmu_arena_seal224_undo_exact(arena, key16, seal_e1, &seal_restored, &real_mac_ok);
     auto t5 = std::chrono::steady_clock::now();
     r.rollback_unfold_us = std::chrono::duration<double, std::micro>(t5 - t4).count();
+    r.seal224_undo_memcmp_zero = (std::memcmp(seal_restored.bytes, seal_e0.bytes, kSeal224Bytes) == 0) &&
+                                 (seal_restored.sum_lo == seal_e0.sum_lo) &&
+                                 (seal_restored.sum_hi == seal_e0.sum_hi);
 
     // Full byte-for-byte ground-truth audit across the ENTIRE arena (not just dirty pages!).
     uint64_t full_mm = rb_mm;
@@ -510,6 +803,9 @@ MmuSnapResult run_mmu_snap_benchmark(const MmuSnapConfig& cfg) {
 
     r.ok = real_mac_ok &&
            r.sip128_tamper_rejected &&
+           r.seal224_o_changed_exact &&
+           r.seal224_undo_memcmp_zero &&
+           (r.seal224_tamper_caught == kSeal224Bytes * 8u) &&
            (r.restore_byte_mismatches == 0ull) &&
            (r.dirty_pages_faulted >= target_dirty) &&
            (r.hardware_faults > 0u) &&
@@ -536,6 +832,11 @@ std::string mmu_snap_result_to_json(const MmuSnapResult& r) {
         << "\"restore_byte_mismatches\":" << r.restore_byte_mismatches << ","
         << "\"restore_abs_err\":" << r.restore_abs_err << ","
         << "\"sip128_tamper_rejected\":" << (r.sip128_tamper_rejected ? "true" : "false") << ","
+        << "\"seal224_bytes\":" << r.seal224_bytes << ","
+        << "\"seal224_o_changed_exact\":" << (r.seal224_o_changed_exact ? "true" : "false") << ","
+        << "\"seal224_undo_memcmp_zero\":" << (r.seal224_undo_memcmp_zero ? "true" : "false") << ","
+        << "\"seal224_tamper_caught\":" << r.seal224_tamper_caught << ","
+        << "\"seal224_sha256\":\"" << r.seal224_sha256_hex << "\","
         << "\"io_audit_available\":" << (r.io_audit_available ? "true" : "false") << ","
         << "\"external_disk_bytes_delta\":" << r.external_disk_bytes_delta << ","
         << "\"sip128_tag\":\"" << r.sip128_tag_hex << "\","

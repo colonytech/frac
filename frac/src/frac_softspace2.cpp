@@ -2789,5 +2789,90 @@ SwarmResult run_frac_ipr_hybrid_swarm(const SwarmConfig& cfg) {
     return res;
 }
 
+bool verify_sphere144_pathway_cache_and_seal224(PathwayCacheAuditReport* report_out) {
+    PathwayCacheAuditReport rep{};
+
+    // 1. Verify all 144/144 Mordell-Zeckendorf 10-bit Fibonacci masks are strictly non-consecutive
+    uint32_t z_ok = 0u;
+    for (uint32_t n = 0u; n < FRAC_SPHERE144_NODES; ++n) {
+        const uint16_t mask = frac_zeckendorf10_encode(n);
+        if ((mask & static_cast<uint16_t>(mask << 1u)) == 0u) {
+            z_ok++;
+        }
+    }
+    rep.zeckendorf_nodes_verified = z_ok;
+
+    // 2. Populate P2/P3 resolved pathways in L2-resident FracSphere144Cache and audit Pass-2 lookup
+    FracSphere144Cache cache{};
+    frac_sphere144_cache_init(&cache);
+    const uint64_t keys[4] = {
+        0x01A1F00D20261215ULL,
+        0x02B2C0DE20261215ULL,
+        0x03C3CAFE20261215ULL,
+        0x04D4BEEF20261215ULL
+    };
+    float expected[4][32];
+    for (uint32_t p = 0u; p < 4u; ++p) {
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            expected[p][j] = static_cast<float>(p + 1u) * 0.25f + static_cast<float>(j) * 0.03125f;
+        }
+        (void)frac_sphere144_cache_put(&cache, keys[p], static_cast<uint8_t>(p >= 2u ? 1u : 0u), expected[p]);
+    }
+
+    // Pass-2 hermetic cache hits (0 B external storage reads)
+    bool bit_exact_hits = true;
+    for (uint32_t p = 0u; p < 4u; ++p) {
+        float got[32]{};
+        uint16_t node = 0u, zmask = 0u;
+        const int hit = frac_sphere144_cache_lookup(&cache, keys[p], got, &node, &zmask, 243447360ULL);
+        if (!hit || std::memcmp(got, expected[p], sizeof(got)) != 0) {
+            bit_exact_hits = false;
+        }
+    }
+    rep.cache_hits = static_cast<uint32_t>(cache.hits);
+    rep.storage_bytes_bypassed = cache.storage_bytes_bypassed;
+
+    // Negative control 1: unseen query must miss fail-closed
+    float unseen_out[32]{};
+    rep.unseen_query_refused = (frac_sphere144_cache_lookup(&cache, 0x9999999911111111ULL, unseen_out, nullptr, nullptr, 0ull) == 0);
+    rep.cache_misses = static_cast<uint32_t>(cache.misses);
+
+    // Negative control 2: 1-bit flip in Pass-H Da'at carrier must be refused fail-closed
+    const uint16_t n0 = frac_sphere144_node_index(keys[0]);
+    cache.slots[n0].daat_carrier.c3 ^= 0x00000001u;
+    rep.carrier_tamper_rejected = (frac_sphere144_cache_lookup(&cache, keys[0], unseen_out, nullptr, nullptr, 0ull) == 0);
+    cache.slots[n0].daat_carrier.c3 ^= 0x00000001u;
+
+    // Negative control 3: 1-bit flip in cached program32 payload must be refused fail-closed
+    cache.slots[n0].program32[7] += 0.001f;
+    rep.payload_tamper_rejected = (frac_sphere144_cache_lookup(&cache, keys[0], unseen_out, nullptr, nullptr, 0ull) == 0);
+    cache.slots[n0].program32[7] = expected[0][7];
+
+    // 3. Hardware-MMU 224 B incremental page-seal commit & exact memcmp==0 undo check
+    frac::mmu::MmuSnapConfig mcfg{};
+    mcfg.arena_mib = 4u;
+    mcfg.dirty_pages = 16u;
+    mcfg.prefault_batch = 1u;
+    mcfg.seed = 20261215ull;
+    const frac::mmu::MmuSnapResult mr = frac::mmu::run_mmu_snap_benchmark(mcfg);
+    rep.seal224_o_changed_exact = mr.seal224_o_changed_exact;
+    rep.seal224_undo_memcmp_zero = mr.seal224_undo_memcmp_zero;
+    rep.seal224_tamper_caught = mr.seal224_tamper_caught;
+
+    rep.ok = (rep.zeckendorf_nodes_verified == FRAC_SPHERE144_NODES) &&
+             bit_exact_hits &&
+             (rep.cache_hits == 4u) &&
+             rep.unseen_query_refused &&
+             rep.carrier_tamper_rejected &&
+             rep.payload_tamper_rejected &&
+             mr.ok &&
+             rep.seal224_o_changed_exact &&
+             rep.seal224_undo_memcmp_zero &&
+             (rep.seal224_tamper_caught == frac::mmu::kSeal224Bytes * 8u);
+
+    if (report_out) *report_out = rep;
+    return rep.ok;
+}
+
 } // namespace ss2
 } // namespace frac

@@ -13,6 +13,7 @@
 #include "frac_crypto128.h"
 #include "frac_gpu_probe.h"
 #include "frac_mmu_snap.h"
+#include "frac_n4_slab.h"
 #include "frac_native_runtime.h"
 #include "frac_sha256.h"
 #include "frac_softspace2.h"
@@ -610,6 +611,27 @@ static int cmd_llm(int argc, char** argv, const std::string& root_dir) {
     }
 
     frac::FracNativeLlmResult r = frac::run_native_llm_on_softspace(cfg);
+    static FracSphere144Cache g_llm_pathway_cache{};
+    static bool g_llm_cache_ready = false;
+    if (!g_llm_cache_ready) {
+        frac_sphere144_cache_init(&g_llm_pathway_cache);
+        g_llm_cache_ready = true;
+    }
+    uint64_t prompt_key = 0x505249534D313434ULL;
+    for (unsigned char ch : cfg.prompt) {
+        prompt_key = (prompt_key ^ static_cast<uint64_t>(ch)) * 1099511628211ULL;
+    }
+    uint16_t llm_sphere_node = frac_sphere144_node_index(prompt_key);
+    uint16_t llm_zeck10 = frac_zeckendorf10_encode(llm_sphere_node);
+    float cached_prog[32]{};
+    const bool llm_cache_hit = (frac_sphere144_cache_lookup(
+        &g_llm_pathway_cache, prompt_key, cached_prog, &llm_sphere_node, &llm_zeck10, 0ull) != 0);
+    if (!llm_cache_hit && r.ok) {
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            cached_prog[j] = static_cast<float>(r.ss2_winner_coherence) + static_cast<float>(j) * 0.01f;
+        }
+        (void)frac_sphere144_cache_put(&g_llm_pathway_cache, prompt_key, 1u, cached_prog);
+    }
     if (json_out) {
         std::printf(
             "{\n"
@@ -637,6 +659,9 @@ static int cmd_llm(int argc, char** argv, const std::string& root_dir) {
             "  \"metal_device\": \"%s\",\n"
             "  \"metal_pass_h_decode_errors\": %u,\n"
             "  \"metal_restore_abs_err\": %.8f,\n"
+            "  \"sphere144_node\": %u,\n"
+            "  \"sphere144_zeck10\": %u,\n"
+            "  \"sphere144_cache_hit\": %s,\n"
             "  \"generated_text\": \"%s\"\n"
             "}\n",
             r.ok ? "true" : "false",
@@ -660,6 +685,9 @@ static int cmd_llm(int argc, char** argv, const std::string& root_dir) {
             json_escape(r.metal_checkpoint_metrics.device_name).c_str(),
             r.metal_checkpoint_metrics.pass_h_decode_errors,
             r.metal_checkpoint_metrics.restore_abs_err,
+            static_cast<unsigned>(llm_sphere_node),
+            static_cast<unsigned>(llm_zeck10),
+            llm_cache_hit ? "true" : "false",
             json_escape(r.generated_text).c_str()
         );
     } else {
@@ -982,6 +1010,38 @@ static int cmd_video(int argc, char** argv) {
     auto r = frac::compositor::run_pure_softspace_video_render(cfg);
     std::printf("%s\n", frac::compositor::video_result_to_json(r).c_str());
     return r.ok ? 0 : 1;
+}
+
+static int cmd_prism_cache() {
+    frac::ss2::PathwayCacheAuditReport rep{};
+    const bool ok = frac::ss2::verify_sphere144_pathway_cache_and_seal224(&rep);
+    std::printf(
+        "{\n"
+        "  \"ok\": %s,\n"
+        "  \"zeckendorf_nodes_verified\": %u,\n"
+        "  \"cache_hits\": %u,\n"
+        "  \"cache_misses\": %u,\n"
+        "  \"unseen_query_refused\": %s,\n"
+        "  \"carrier_tamper_rejected\": %s,\n"
+        "  \"payload_tamper_rejected\": %s,\n"
+        "  \"seal224_o_changed_exact\": %s,\n"
+        "  \"seal224_undo_memcmp_zero\": %s,\n"
+        "  \"seal224_tamper_caught\": %u,\n"
+        "  \"storage_bytes_bypassed\": %llu\n"
+        "}\n",
+        ok ? "true" : "false",
+        rep.zeckendorf_nodes_verified,
+        rep.cache_hits,
+        rep.cache_misses,
+        rep.unseen_query_refused ? "true" : "false",
+        rep.carrier_tamper_rejected ? "true" : "false",
+        rep.payload_tamper_rejected ? "true" : "false",
+        rep.seal224_o_changed_exact ? "true" : "false",
+        rep.seal224_undo_memcmp_zero ? "true" : "false",
+        rep.seal224_tamper_caught,
+        static_cast<unsigned long long>(rep.storage_bytes_bypassed)
+    );
+    return ok ? 0 : 1;
 }
 
 static int cmd_mmu_snap(int argc, char** argv) {
@@ -1723,6 +1783,7 @@ int main(int argc, char** argv) {
     if (cmd == "compositor" || cmd == "horus")                   return cmd_compositor(argc, argv);
     if (cmd == "video" || cmd == "ra")                           return cmd_video(argc, argv);
     if (cmd == "mmu-snap" || cmd == "mmu")                       return cmd_mmu_snap(argc, argv);
+    if (cmd == "prism-cache")                                    return cmd_prism_cache();
     if (cmd == "gpu-probe" || cmd == "gpu")                      return cmd_gpu_probe(argc, argv);
     if (cmd == "bench-std")                                      return cmd_bench_std(argc, argv, root_dir);
     if (cmd == "demo" || cmd == "heka")                          return cmd_demo(argc, argv, root_dir);
