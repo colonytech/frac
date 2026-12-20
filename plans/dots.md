@@ -30,7 +30,7 @@ desktop."
   `git clean -fd`, `reset --hard`, or "stage all" against a `$HOME` work tree
   is a home-directory-eraser; `git add -A` can ingest `~/.ssh` and the object
   store into itself (`status.showUntrackedFiles no` only affects `status`);
-  `remote add` + `push` silently defeats local-only. Experts can construct the
+  `remote add` + `push` bypasses local-scoped isolation. Experts can construct the
   raw invocation themselves; Omarchy will not bless it.
 - **Distributed git across machines**: two machines auto-committing timer and
   update snapshots into a shared branch conflict constantly. History and sync
@@ -111,7 +111,7 @@ internal `omarchy-dots-snapshot "<label>"`:
    it seven times).
 4. **`omarchy-reinstall-configs`**: a "before" snapshot — honestly labeled.
    This operation replays all of `/etc/skel`; a manifest repo does **not**
-   make it reversible and we don't claim it does.
+   keep this operation reversible.
 5. **Timer**: an hourly-ish systemd user timer committing only if dirty, so
    hand edits are captured — without it, "restore my bindings from last week"
    fails for any edit not followed by an Omarchy operation.

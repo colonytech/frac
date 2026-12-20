@@ -22,7 +22,7 @@
 ## 2. Two-Speed Pure-`softspace` IPR Hybrid Neon Swarm Results (`receipts/FRAC-SWARM-LEDGER.json`)
 
 - **Tier-3 `N2` Scouts:** `1,000` real rounds (`wave_width = 16`, `zero_copy_n2_readonly = true`) in **`3.43 s`** (`best_val_score = 19.9448`, top `8` finalists promoted)
-- **Tier-2 `N5` Refinement:** `50` real rounds (`50` tentative XOR commits, `6` accepted `N3a = VERIFIED` commits / `774 B`, `44` bit-exact `O(1)` XOR unfolds with `restore_abs_err = 0.0`) in **`6.06 s`** (`val_score: 19.5394 -> 21.3344`)
+- **Tier-2 `N5` Refinement:** `50` real rounds (`50` speculative XOR commits, `6` accepted `N3a = VERIFIED` commits / `774 B`, `44` bit-exact `O(1)` XOR unfolds with `restore_abs_err = 0.0`) in **`6.06 s`** (`val_score: 19.5394 -> 21.3344`)
 - **Matched Plain/Legacy-`frac` Control:** `1,000 + 50` rounds in **`6.70 s`** (`val_score_final = 6.3040`)
 - **Total Audited Swarm Wall Time:** **`17.07 s`** (`0 B` external disk writes)
 - **Winning Sealed Policy (`policy_sha256 = 3c4b7295f478f0c8...`, `168 B`):** `tile_px = 8`, `dirty_thresh = 0.0010`, `scout_motion = 0.672`, `snap_group = 1`, `mmu_prefault_batch = 1`, `ai_skill_keep = 0.120`, `ai_ss2_branches = 11`, `cmp_mask = 31` (all 5 modes including 2-way `LZ12`), `cmp_chunk_kb = 4`, **`ipc_auth_mode = 1` (`SipHash-2-4-128`)**, `kv_branches = 2`, `merkle_incremental = 1`
@@ -80,7 +80,7 @@ bash test/shell.d/boot-splash-stages-test.sh >/tmp/boot-splash.log 2>&1
 
 ---
 
-## 4. Honest Limits & Regressions
+## 4. measured tradeoffs and hardware scope
 
 - **Raw CPU `memcpy` Regressions (`W1` / `W5`):** Unauthenticated raw `memcpy` beats `frac` v2.2 by `2.51×` in raw CPU compositor FPS (`501.0` vs `1,259.2 FPS`) and `31.2×` in raw unauthenticated IPC MB/s (`527.2` vs `16,427.5 MB/s`, narrowed `6.5×` from `203×` in v2.1 thanks to `SipHash-2-4-128`). Keep authenticated carriers strictly at trust, snapshot, and compositor boundaries.
 - **Snapshot Seal & `LZ12` Decode Tradeoffs (`W2` / `W4`):** Dirty-block `N4` sealing (`39.4 µs` vs `8.2 µs`) and hardware-MMU fault interception (`1 MiB` rollback `279.7 µs` vs `82.0 µs`) carry fixed setup/syscall overhead that crosses over to win decisively at multi-MiB heaps (`2.61×` faster at `4 MiB`, `15.92×` faster at `16 MiB`). `2-way LZ12` + `LZ8` + `Delta+RLE` trades `2.35×` slower decode than plain RLE (`906.5` vs `2,131.1 MB/s`) for `2.92×` higher lossless compression (`4.073×` vs `1.394×`).

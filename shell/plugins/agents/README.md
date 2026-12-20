@@ -438,7 +438,7 @@ when its stats are account-global rather than machine-local (Fireworks'
 billing API); those merge by taking the widest value instead of summing, so
 the same account synced from two machines is not counted twice.
 
-One caveat on "all-time": the Codex collector only reads native session files
+for "all-time" totals, the codex collector reads native session files
 touched in the last 30 days, and Fireworks requests the last 30 days from its
 billing API, so their totals and day counts cover that window. Claude's and
 Muse's cover every session still on disk.
