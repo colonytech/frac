@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-# `frac` — Native Bare-Metal Linux for Softspace (Built on Omarchy)
+# `frac` / Native Bare-Metal Linux for Softspace (Built on Omarchy)
 
 `frac` runs Linux natively on bare-metal host CPU and GPU hardware (`x86_64` and `aarch64`) across an elastic **Softspace / Softerspace** reversible cavity manifold (`draft-lmtlssss-softspace-02`, IETF Submission `173840`), built on **[Omarchy](https://omarchy.org)** (`omacom/omarchy`, MIT).
 
@@ -17,7 +17,7 @@
 
 1. **Elastic Bare-Metal Softspace Cavity Fabric (`frac/src/frac_cavity.cpp`, `frac/src/frac_metal_cavity.mm`):**
   - Maps primary `4 KiB` RAM pages bijectively onto the **`16 x 16 x 16` Skilling 3D Hilbert cube** (`4,096` sites per primary cube with unit Manhattan step locality $|dx| + |dy| + |dz| = 1$, canonical non-adjacent 32-bit and 64-bit Fibonacci Zeckendorf indices, and $D_{12}$ dihedral vessel sectors) and extends on demand across a **`1,000,000,000,000,000` byte (`1.000 x 10^15 B addressable` / `244,140,625,000` page) sparse elastic manifold**.
-  - Dynamically sizes active GPU/CPU Pass H `57.585`-bit particle buffers from live hardware capacity (`recommendedMaxWorkingSetSize` on Metal, `cudaMemGetInfo` / host RAM on Linux) at full working-set scale—saturating `77,824` pages (`5,758,976` cavities = **`46,071,808` Pass H particles**, `1,710.00 MiB` unified GPU working set) on Apple M1 with `0` Pass H decode errors, `0` IEEE-754 restore errors, and `restore_abs_err = 0.0`.
+  - Dynamically sizes active GPU/CPU Pass H `57.585`-bit particle buffers from live hardware capacity (`recommendedMaxWorkingSetSize` on Metal, `cudaMemGetInfo` / host RAM on Linux) at full working-set scale, saturating `77,824` pages (`5,758,976` cavities = **`46,071,808` Pass H particles**, `1,710.00 MiB` unified GPU working set) on Apple M1 with `0` Pass H decode errors, `0` IEEE-754 restore errors, and `restore_abs_err = 0.0`.
   - Seals state commitments using the Softspace `"jolt.creature.v2\0"` domain-separated **eight-tier 4-ary SHA-256 Merkle tree** at fixed tier labels `(100, 94, 42, 33, 23, 18, 7, 1)` inside deterministic CBOR (RFC 8949) and `COSE_Sign1` (RFC 9052) envelopes, enforcing all five fail-closed relying-party checks before execution or restore.
 
 2. **Firmware 3-Stage Saturation & Bare-Metal Native Execution (`default/limine/`, `default/initcpio/`, `frac/src/frac_native_runtime.cpp`):**
@@ -40,7 +40,7 @@ make all
 
 ### 2. Run Full Live End-to-End Verification (`receipts/FRAC-E2E-RECEIPT.json`)
 
-Executes all six bare-metal verification stages—Skilling 3D Hilbert / 64-bit Zeckendorf / `10^15` B sparse materialization / 8-tier Merkle fail-closed tamper checks, full-capacity 3-stage BIOS saturation (`46,071,808` particles on M1) + native userland session (`free`, `df`, `meminfo`, `0.5 PB` sector probe, in-session Llama-2), bare-metal POSIX binary execution, bare-metal Llama-2 mid-inference KV-cache speculative mutation & `0`-byte-delta uncompute, Apple Silicon Metal Pass H residency (`D = 128`, `3.015 x 10^10` particle reversible transitions/s), and `Akh` snapshot reload—writing measured hardware telemetry to `receipts/FRAC-E2E-RECEIPT.json`:
+Executes all six bare-metal verification stages (Skilling 3D Hilbert / 64-bit Zeckendorf / `10^15` B sparse materialization / 8-tier Merkle fail-closed tamper checks, full-capacity 3-stage BIOS saturation of `46,071,808` particles on M1 plus native userland session `free`, `df`, `meminfo`, `0.5 PB` sector probe, in-session Llama-2, bare-metal POSIX binary execution, bare-metal Llama-2 mid-inference KV-cache speculative mutation & `0`-byte-delta uncompute, Apple Silicon Metal Pass H residency at `D = 128`, `3.015 x 10^10` particle reversible transitions/s, and `Akh` snapshot reload), writing measured hardware telemetry to `receipts/FRAC-E2E-RECEIPT.json`:
 
 ```bash
 make verify
@@ -81,7 +81,7 @@ See [`REPORT.md`](REPORT.md) and [`receipts/FRAC-E2E-RECEIPT.json`](receipts/FRA
 
 <p align="center"><img src="themes/frac/backgrounds/0-construction.png" alt="The frac mark's construction sheet: the Gray-code seam of the cube in Schlegel view, with its dimensions and the fixed boundary cut" width="100%"></p>
 
-The mark is the order-1 three-dimensional Hilbert generator, the 3-bit reflected Gray code `000 001 011 010 110 111 101 100`. Its ends differ in one bit, so it closes into a Hamiltonian cycle of the cube: the seam that splits the cube's surface into two congruent three-face halves. Every parallel projection of that seam crosses itself, so it is drawn in Schlegel perspective down its rotary-reflection axis from an eye √5 half-edges out, which sets the far face at exactly 1/φ² of the near. One rim edge, the Hilbert closing edge `100–000`, is opened as the fixed boundary cut. The metrics are Fibonacci: stroke 34, waist fillets 21 and 55, cut 55, width 377. The wordmark is drawn in the same stroke; its x-height is the mark's waist, and the `c` opens by the mark's cut.
+The mark is the order-1 three-dimensional Hilbert generator, the 3-bit reflected Gray code `000 001 011 010 110 111 101 100`. Its ends differ in one bit, so it closes into a Hamiltonian cycle of the cube: the seam that splits the cube's surface into two congruent three-face halves. Every parallel projection of that seam crosses itself, so it is drawn in Schlegel perspective down its rotary-reflection axis from an eye √5 half-edges out, which sets the far face at exactly 1/φ² of the near. One rim edge, the Hilbert closing edge `100–000`, is opened as the fixed boundary cut. Fibonacci metrics govern every proportion: stroke 34, waist fillets 21 and 55, cut 55, width 377. The wordmark is drawn in the same stroke; its x-height is the mark's waist, and the `c` opens by the mark's cut.
 
 - [`frac_mark.py`](frac/visuals/frac_mark.py), [`frac_lockup.py`](frac/visuals/frac_lockup.py) and [`frac_sheet.py`](frac/visuals/frac_sheet.py) in `frac/visuals/` regenerate the mark, `logo.svg` (and the path `default/splash/ui/Logo.qml` draws), and the construction sheet above from that geometry, byte for byte.
 - The `frac` theme (`themes/frac/`) is a drafting sheet: vellum `#F6F4EE`, carbon ink `#0B0B0C`, pencil greys, and signal vermilion `#D13B27` kept for what is live, such as the focused window or a failed gate. Its boot splash prints the lockup in ink.
@@ -103,6 +103,21 @@ The mark is the order-1 three-dimensional Hilbert generator, the 3-bit reflected
 - [The omarchy Command](manual/33-omarchy-cli.md)
 - [System Snapshots](manual/48-system-snapshots.md)
 - [Security](manual/49-security.md)
+
+## Connected Softspace Stack
+
+- **pulsar** (sovereign nested kinetic pod engine unifying hosted open-weight models and native innerface computation grounded in `aquarius 2.2.2` doi `10.5281/zenodo.25464866`, `v1.0.0`, doi `10.5281/zenodo.25465349`): `https://git.colony.technology/pulsar` · `https://github.com/aquariuslab/pulsar`
+- **softspace** (`draft-lmtlssss-softspace-05`, doi `10.5281/zenodo.25464671`): `https://git.colony.technology/softspace`
+- **pbit** (constant `237,600` b dyadic petabit manifold): `https://git.colony.technology/pbit`
+- **highwayman** (`draft-lmtlssss-highwayman-00`, `grp1` geometric round-point lateral line, doi `10.5281/zenodo.25464654`): `https://git.colony.technology/highwayman`
+- **liquidlight** (`draft-lmtlssss-liquidlight-01`, display-observer optical transport, doi `10.5281/zenodo.25464699`): `https://git.colony.technology/liquidlight`
+- **softshell** (outer language boundary membrane and `n3a = 0` shield, doi `10.5281/zenodo.25454108`): `https://git.colony.technology/softshell`
+- **leanonme** (lean 4.35.0 formal specification spine `v1.1.0`, doi `10.5281/zenodo.25464635`): `https://git.colony.technology/leanonme`
+- **denserender** (native `softspace` resolution-unbounded gpu render engine): `https://git.colony.technology/denserender`
+- **minefield** (shared-state cooperative consensus ring): `https://git.colony.technology/minefield`
+- **pricklypair** (keyless physical boundary authority): `https://git.colony.technology/pricklypair`
+- **httpc** (conjugate state transfer): `https://git.colony.technology/httpc`
+- **speedrunpapi** (local universal verification engine in `softspace`): `https://git.colony.technology/speedrunpapi`
 
 ## License
 
