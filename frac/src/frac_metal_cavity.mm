@@ -14,6 +14,7 @@
 #include "frac_pass_h_tables.h"
 #include "frac_sha256.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -555,6 +556,32 @@ kernel void kernel_frac_decode_hilbert_pages(
 }
 )MSL";
 
+static inline void populate_pass_h_config(
+    FracMetalConfig& cfg,
+    uint32_t n_pages,
+    uint32_t total_pts,
+    uint32_t depth_d,
+    uint32_t target_page_ord,
+    uint32_t target_word_ofs,
+    float overlay_delta_f32
+) {
+    for (size_t i = 0; i < 5; ++i) cfg.poly_om[i] = kPassH_PolyOm[i];
+    for (size_t i = 0; i < 2; ++i) cfg.r_params[i] = kPassH_RParams[i];
+    for (size_t i = 0; i < 10; ++i) cfg.scales[i] = kPassH_Scales[i];
+    for (size_t i = 0; i < 12; ++i) {
+        cfg.v_xring[i] = kPassH_VXRing[i];
+        cfg.v_yring[i] = kPassH_VYRing[i];
+    }
+    cfg.num_pages = n_pages;
+    cfg.particles_per_page = FRAC_PARTICLES_PER_PAGE;
+    cfg.total_particles = total_pts;
+    cfg.depth_D = depth_d;
+    cfg.in_step_u = 1u;
+    cfg.target_page_ord = target_page_ord;
+    cfg.target_word_ofs = target_word_ofs & 0xFFCu;
+    cfg.overlay_delta_f32 = overlay_delta_f32;
+}
+
 } // namespace
 
 MetalBenchMetrics run_metal_pass_h_cavity_residency(
@@ -621,27 +648,21 @@ MetalBenchMetrics run_metal_pass_h_cavity_residency(
         id<MTLBuffer> bufDecodedRam = [dev newBufferWithLength:ram_bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufTabTh      = [dev newBufferWithBytes:kPassH_TabThU32 length:sizeof(kPassH_TabThU32) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufTabPsi     = [dev newBufferWithBytes:kPassH_TabPsiU32 length:sizeof(kPassH_TabPsiU32) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufCfg        = [dev newBufferWithLength:sizeof(FracMetalConfig) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufAudit      = [dev newBufferWithLength:sizeof(FracMetalAudit) options:MTLResourceStorageModeShared];
 
         std::memset([bufDecodedRam contents], 0, ram_bytes);
         std::memset([bufAudit contents], 0, sizeof(FracMetalAudit));
 
         FracMetalConfig cfg{};
-        std::memcpy(cfg.poly_om, kPassH_PolyOm, sizeof(kPassH_PolyOm));
-        std::memcpy(cfg.r_params, kPassH_RParams, sizeof(kPassH_RParams));
-        std::memcpy(cfg.scales, kPassH_Scales, sizeof(kPassH_Scales));
-        std::memcpy(cfg.v_xring, kPassH_VXRing, sizeof(kPassH_VXRing));
-        std::memcpy(cfg.v_yring, kPassH_VYRing, sizeof(kPassH_VYRing));
-        cfg.num_pages = n_pages;
-        cfg.particles_per_page = FRAC_PARTICLES_PER_PAGE;
-        cfg.total_particles = total_pts;
-        cfg.depth_D = reversible_depth_D;
-        cfg.in_step_u = 1u;
-        cfg.target_page_ord = (target_f32_page_ord < n_pages) ? target_f32_page_ord : 0u;
-        cfg.target_word_ofs = target_f32_word_ofs & 0xFFCu;
-        cfg.overlay_delta_f32 = overlay_delta_f32;
-        std::memcpy([bufCfg contents], &cfg, sizeof(cfg));
+        populate_pass_h_config(
+            cfg,
+            n_pages,
+            total_pts,
+            reversible_depth_D,
+            (target_f32_page_ord < n_pages) ? target_f32_page_ord : 0u,
+            target_f32_word_ofs,
+            overlay_delta_f32
+        );
 
         MTLSize tgSize = MTLSizeMake(128, 1, 1);
         uint32_t padded = ((total_pts + 127u) / 128u) * 128u;
@@ -655,7 +676,7 @@ MetalBenchMetrics run_metal_pass_h_cavity_residency(
             [enc setBuffer:bufGuestRam offset:0 atIndex:0];
             [enc setBuffer:bufParticles offset:0 atIndex:1];
             [enc setBuffer:bufTau0 offset:0 atIndex:2];
-            [enc setBuffer:bufCfg offset:0 atIndex:3];
+            [enc setBytes:&cfg length:sizeof(cfg) atIndex:3];
             [enc setBuffer:bufTabTh offset:0 atIndex:4];
             [enc dispatchThreads:gridSize threadsPerThreadgroup:tgSize];
             [enc endEncoding];
@@ -678,7 +699,7 @@ MetalBenchMetrics run_metal_pass_h_cavity_residency(
             [enc setBuffer:bufGuestRam offset:0 atIndex:0];
             [enc setBuffer:bufParticles offset:0 atIndex:1];
             [enc setBuffer:bufTau0 offset:0 atIndex:2];
-            [enc setBuffer:bufCfg offset:0 atIndex:3];
+            [enc setBytes:&cfg length:sizeof(cfg) atIndex:3];
             [enc setBuffer:bufTabTh offset:0 atIndex:4];
             [enc setBuffer:bufTabPsi offset:0 atIndex:5];
             [enc setBuffer:bufAudit offset:0 atIndex:6];
@@ -702,7 +723,7 @@ MetalBenchMetrics run_metal_pass_h_cavity_residency(
             [enc setComputePipelineState:psoDecode];
             [enc setBuffer:bufParticles offset:0 atIndex:0];
             [enc setBuffer:bufDecodedRam offset:0 atIndex:1];
-            [enc setBuffer:bufCfg offset:0 atIndex:2];
+            [enc setBytes:&cfg length:sizeof(cfg) atIndex:2];
             [enc setBuffer:bufTabPsi offset:0 atIndex:3];
             [enc setBuffer:bufAudit offset:0 atIndex:4];
             [enc dispatchThreads:gridSize threadsPerThreadgroup:tgSize];
@@ -751,8 +772,8 @@ MetalBenchMetrics run_metal_pass_h_cavity_residency(
         uint8_t world_id[32], lease_id[32], prev_sync[32], next_sync[32], frame[4096], frame_hash[32];
         frac_sha256_oneshot("frac.softspace.world.quattro.v1", 31, world_id);
         frac_sha256_oneshot("frac.softspace.lease.metal.v1", 29, lease_id);
-        std::memcpy(prev_sync, tau0_digest, 32);
-        std::memcpy(next_sync, prev_sync, 32);
+        std::copy_n(tau0_digest, 32, prev_sync);
+        std::copy_n(prev_sync, 32, next_sync);
         frac_httpc02_corot_advance(next_sync, lease_id, reversible_depth_D, rest_digest);
         frac_httpc02_pack_frame(frame, world_id, lease_id, prev_sync, next_sync, rest_digest,
                                 1ull, uint64_t(total_pts) * reversible_depth_D, 32u, rest_digest);
@@ -770,7 +791,9 @@ BiosBootPipelineMetrics run_bios_3stage_boot_pipeline(FracCavityFabric& fabric) 
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
-            out.compute_backend = "CPU-PassH-Fallback";
+            out.executed = false;
+            out.all_stages_ok = false;
+            out.compute_backend = "metal_unavailable_fail_closed";
             return out;
         }
         out.compute_backend = std::string([[dev name] UTF8String]) + " Metal Pass H";
@@ -844,34 +867,28 @@ BiosBootPipelineMetrics run_bios_3stage_boot_pipeline(FracCavityFabric& fabric) 
         const uint32_t sat_particles = sat_pages * FRAC_PARTICLES_PER_PAGE;
         id<MTLBuffer> bufTabTh     = [dev newBufferWithBytes:kPassH_TabThU32 length:sizeof(kPassH_TabThU32) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufTabPsi    = [dev newBufferWithBytes:kPassH_TabPsiU32 length:sizeof(kPassH_TabPsiU32) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> bufCfg       = [dev newBufferWithLength:sizeof(FracMetalConfig) options:MTLResourceStorageModeShared];
         id<MTLBuffer> bufAudit     = [dev newBufferWithLength:sizeof(FracMetalAudit) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bufBaseRam   = [dev newBufferWithBytes:fabric.active_ram() length:FRAC_RAM_BYTES options:MTLResourceStorageModeShared];
 
-        // Seed Stage 1 boot backing pages across the full saturated Hilbert aperture
-        uint8_t* sat_ptr = static_cast<uint8_t*>([bufSatRam contents]);
-        for (size_t off = 0; off < size_t(sat_pages) * FRAC_PAGE_BYTES; off += FRAC_RAM_BYTES) {
-            size_t chunk = std::min<size_t>(FRAC_RAM_BYTES, size_t(sat_pages) * FRAC_PAGE_BYTES - off);
-            std::memcpy(sat_ptr + off, fabric.active_ram(), chunk);
+        // Seed Stage 1 boot backing pages across the full saturated Hilbert aperture via GPU blit DMA
+        {
+            uint8_t* base_ptr = static_cast<uint8_t*>([bufBaseRam contents]);
+            *reinterpret_cast<float*>(base_ptr + 64u) = 0.026080608368f;
+            id<MTLCommandBuffer> bcb = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [bcb blitCommandEncoder];
+            const size_t total_sat_bytes = size_t(sat_pages) * FRAC_PAGE_BYTES;
+            for (size_t off = 0; off < total_sat_bytes; off += FRAC_RAM_BYTES) {
+                size_t chunk = std::min<size_t>(FRAC_RAM_BYTES, total_sat_bytes - off);
+                [blit copyFromBuffer:bufBaseRam sourceOffset:0 toBuffer:bufSatRam destinationOffset:off size:chunk];
+            }
+            [blit endEncoding];
+            [bcb commit];
+            [bcb waitUntilCompleted];
         }
-        float seed_w = 0.026080608368f;
-        std::memcpy(sat_ptr + 64u, &seed_w, 4);
         std::memset([bufAudit contents], 0, sizeof(FracMetalAudit));
 
         FracMetalConfig cfg{};
-        std::memcpy(cfg.poly_om, kPassH_PolyOm, sizeof(kPassH_PolyOm));
-        std::memcpy(cfg.r_params, kPassH_RParams, sizeof(kPassH_RParams));
-        std::memcpy(cfg.scales, kPassH_Scales, sizeof(kPassH_Scales));
-        std::memcpy(cfg.v_xring, kPassH_VXRing, sizeof(kPassH_VXRing));
-        std::memcpy(cfg.v_yring, kPassH_VYRing, sizeof(kPassH_VYRing));
-        cfg.num_pages = sat_pages;
-        cfg.particles_per_page = FRAC_PARTICLES_PER_PAGE;
-        cfg.total_particles = sat_particles;
-        cfg.depth_D = 8u;
-        cfg.in_step_u = 1u;
-        cfg.target_page_ord = 0u;
-        cfg.target_word_ofs = 64u;
-        cfg.overlay_delta_f32 = 0.000244140625f;
-        std::memcpy([bufCfg contents], &cfg, sizeof(cfg));
+        populate_pass_h_config(cfg, sat_pages, sat_particles, 8u, 0u, 64u, 0.000244140625f);
 
         MTLSize tgSize = MTLSizeMake(128, 1, 1);
         MTLSize satGrid = MTLSizeMake(((sat_particles + 127u) / 128u) * 128u, 1, 1);
@@ -883,7 +900,7 @@ BiosBootPipelineMetrics run_bios_3stage_boot_pipeline(FracCavityFabric& fabric) 
             [enc setBuffer:bufSatRam offset:0 atIndex:0];
             [enc setBuffer:bufParticles offset:0 atIndex:1];
             [enc setBuffer:bufTau0 offset:0 atIndex:2];
-            [enc setBuffer:bufCfg offset:0 atIndex:3];
+            [enc setBytes:&cfg length:sizeof(cfg) atIndex:3];
             [enc setBuffer:bufTabTh offset:0 atIndex:4];
             [enc dispatchThreads:satGrid threadsPerThreadgroup:tgSize];
             [enc endEncoding];
@@ -909,7 +926,7 @@ BiosBootPipelineMetrics run_bios_3stage_boot_pipeline(FracCavityFabric& fabric) 
             [enc setBuffer:bufSatRam offset:0 atIndex:0];
             [enc setBuffer:bufParticles offset:0 atIndex:1];
             [enc setBuffer:bufTau0 offset:0 atIndex:2];
-            [enc setBuffer:bufCfg offset:0 atIndex:3];
+            [enc setBytes:&cfg length:sizeof(cfg) atIndex:3];
             [enc setBuffer:bufTabTh offset:0 atIndex:4];
             [enc setBuffer:bufTabPsi offset:0 atIndex:5];
             [enc setBuffer:bufAudit offset:0 atIndex:6];
@@ -973,7 +990,6 @@ BiosBootPipelineMetrics run_bios_3stage_boot_pipeline(FracCavityFabric& fabric) 
             cfg.num_pages = cand_pages;
             cfg.total_particles = cand_pts;
             cfg.depth_D = 4u;
-            std::memcpy([bufCfg contents], &cfg, sizeof(cfg));
 
             MTLSize cGrid = MTLSizeMake(((cand_pts + 127u) / 128u) * 128u, 1, 1);
 
@@ -986,7 +1002,7 @@ BiosBootPipelineMetrics run_bios_3stage_boot_pipeline(FracCavityFabric& fabric) 
                 [enc setBuffer:bufSatRam offset:0 atIndex:0];
                 [enc setBuffer:bufParticles offset:0 atIndex:1];
                 [enc setBuffer:bufTau0 offset:0 atIndex:2];
-                [enc setBuffer:bufCfg offset:0 atIndex:3];
+                [enc setBytes:&cfg length:sizeof(cfg) atIndex:3];
                 [enc setBuffer:bufTabTh offset:0 atIndex:4];
                 [enc setBuffer:bufTabPsi offset:0 atIndex:5];
                 [enc setBuffer:bufAudit offset:0 atIndex:6];

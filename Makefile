@@ -6,7 +6,12 @@
 UNAME_S := $(shell uname -s)
 BUILD_DIR    := frac/build
 WORKLOAD_DIR := $(BUILD_DIR)/workloads
+RV32_BUILD_DIR := $(BUILD_DIR)/rv32_compat
+RV32_WORKLOAD_DIR := $(BUILD_DIR)/rv32_workloads
 ENGINE       := $(BUILD_DIR)/frac-engine
+RV32_LIB     := $(BUILD_DIR)/librv32_compat.a
+AR           ?= ar
+RV_CLANG     ?= $(shell if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then echo /opt/homebrew/opt/llvm/bin/clang; else command -v clang || true; fi)
 
 ifeq ($(UNAME_S),Darwin)
 CC        ?= clang
@@ -39,15 +44,32 @@ NATIVE_WORKLOADS := \
 	$(WORKLOAD_DIR)/frac_cavity_probe \
 	$(WORKLOAD_DIR)/legacy_llama2_native
 
-.PHONY: all host workloads swarm demo verify bench-metal bench-std mmu-snap gpu-probe clean
+RV32_COMPAT_OBJS := \
+	$(RV32_BUILD_DIR)/frac_exec.o \
+	$(RV32_BUILD_DIR)/frac_kernel.o \
+	$(RV32_BUILD_DIR)/rv32ima_core_native.o
 
-all: host workloads
+RV32_SYSROOT_INC := frac/legacy/rv32_compat/workloads/rv32_linux_sysroot/include
+RV32_SYSROOT_RT  := frac/legacy/rv32_compat/workloads/rv32_linux_sysroot/rv32_libc_libm_rt.c
+RV32_WORKLOAD_ELFS := \
+	$(RV32_WORKLOAD_DIR)/frac_guest_probe.elf \
+	$(RV32_WORKLOAD_DIR)/frac_mem_guest.elf
+
+.PHONY: all host workloads rv32-compat rv32-workloads swarm demo verify bench-metal bench-std mmu-snap gpu-probe clean
+
+all: host workloads rv32-compat rv32-workloads
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
 $(WORKLOAD_DIR):
 	@mkdir -p $(WORKLOAD_DIR)
+
+$(RV32_BUILD_DIR):
+	@mkdir -p $(RV32_BUILD_DIR)
+
+$(RV32_WORKLOAD_DIR):
+	@mkdir -p $(RV32_WORKLOAD_DIR)
 
 $(BUILD_DIR)/frac_cavity.o: frac/src/frac_cavity.cpp frac/include/frac_cavity.h frac/include/frac_merkle_canonical.h frac/include/frac_n4_slab.h frac/include/frac_pass_h_tables.h frac/include/frac_sha256.h | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -85,9 +107,41 @@ $(WORKLOAD_DIR)/frac_cavity_probe: frac/workloads/frac_cavity_probe.c | $(WORKLO
 $(WORKLOAD_DIR)/legacy_llama2_native: frac/workloads/legacy_llama2_c.c | $(WORKLOAD_DIR)
 	$(CC) $(CFLAGS) $< -o $@ -lm
 
+$(RV32_BUILD_DIR)/frac_exec.o: frac/legacy/rv32_compat/src/frac_exec.cpp frac/legacy/rv32_compat/include/frac_rv32_spine.h | $(RV32_BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Ifrac/legacy/rv32_compat/include -c $< -o $@
+
+$(RV32_BUILD_DIR)/frac_kernel.o: frac/legacy/rv32_compat/src/frac_kernel.cpp frac/legacy/rv32_compat/include/frac_rv32_spine.h frac/legacy/rv32_compat/include/rv32ima_core_native.h | $(RV32_BUILD_DIR)
+	$(CXX) $(CXXFLAGS) -Ifrac/legacy/rv32_compat/include -c $< -o $@
+
+$(RV32_BUILD_DIR)/rv32ima_core_native.o: frac/legacy/rv32_compat/src/rv32ima_core_native.c frac/legacy/rv32_compat/include/rv32ima_core_native.h | $(RV32_BUILD_DIR)
+	$(CC) -O3 -std=c11 -Wall -Wextra -Wno-unused-parameter -Ifrac/include -Ifrac/legacy/rv32_compat/include -c $< -o $@
+
+$(RV32_LIB): $(RV32_COMPAT_OBJS)
+	$(AR) rcs $@ $^
+
+$(RV32_WORKLOAD_DIR)/frac_guest_probe.elf: $(RV32_SYSROOT_RT) frac/legacy/rv32_compat/workloads/frac_guest_probe.c | $(RV32_WORKLOAD_DIR)
+	@if [ -n "$(RV_CLANG)" ] && "$(RV_CLANG)" --print-targets 2>/dev/null | grep -q riscv32; then \
+		RES_INC="$$("$(RV_CLANG)" -print-resource-dir)/include"; \
+		PATH="/opt/homebrew/opt/llvm/bin:$$PATH" "$(RV_CLANG)" --target=riscv32-unknown-linux-gnu -march=rv32ima -mabi=ilp32 -O2 -ffreestanding -fno-builtin -nostdlib -nostdinc -isystem "$(RV32_SYSROOT_INC)" -isystem "$$RES_INC" -fuse-ld=lld -mno-relax -static -Wl,-e,_start $(RV32_SYSROOT_RT) frac/legacy/rv32_compat/workloads/frac_guest_probe.c -o $@; \
+	else \
+		echo "riscv32 clang unavailable; skipping $@"; \
+	fi
+
+$(RV32_WORKLOAD_DIR)/frac_mem_guest.elf: $(RV32_SYSROOT_RT) frac/legacy/rv32_compat/workloads/frac_mem_guest.c | $(RV32_WORKLOAD_DIR)
+	@if [ -n "$(RV_CLANG)" ] && "$(RV_CLANG)" --print-targets 2>/dev/null | grep -q riscv32; then \
+		RES_INC="$$("$(RV_CLANG)" -print-resource-dir)/include"; \
+		PATH="/opt/homebrew/opt/llvm/bin:$$PATH" "$(RV_CLANG)" --target=riscv32-unknown-linux-gnu -march=rv32ima -mabi=ilp32 -O2 -ffreestanding -fno-builtin -nostdlib -nostdinc -isystem "$(RV32_SYSROOT_INC)" -isystem "$$RES_INC" -fuse-ld=lld -mno-relax -static -Wl,-e,_start $(RV32_SYSROOT_RT) frac/legacy/rv32_compat/workloads/frac_mem_guest.c -o $@; \
+	else \
+		echo "riscv32 clang unavailable; skipping $@"; \
+	fi
+
 host: $(ENGINE)
 
 workloads: $(NATIVE_WORKLOADS)
+
+rv32-compat: $(RV32_LIB)
+
+rv32-workloads: $(RV32_WORKLOAD_ELFS)
 
 bench-metal: $(ENGINE)
 	OMARCHY_PATH="$(CURDIR)" $(ENGINE) bench-metal --pages 4096 --depth 128
@@ -115,4 +169,4 @@ verify: all
 	OMARCHY_PATH="$(CURDIR)" $(ENGINE) verify --receipt "$(CURDIR)/receipts/FRAC-E2E-RECEIPT.json"
 
 clean:
-	rm -rf $(BUILD_DIR)/*.o $(ENGINE) $(WORKLOAD_DIR) $(BUILD_DIR)/*.fracsnap $(BUILD_DIR)/*.ppm $(BUILD_DIR)/*.n4ss /tmp/frac-demo-run
+	rm -rf $(BUILD_DIR)/*.o $(ENGINE) $(RV32_LIB) $(RV32_BUILD_DIR) $(RV32_WORKLOAD_DIR) $(WORKLOAD_DIR) $(BUILD_DIR)/*.fracsnap $(BUILD_DIR)/*.ppm $(BUILD_DIR)/*.n4ss /tmp/frac-demo-run

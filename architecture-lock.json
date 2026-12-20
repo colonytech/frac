@@ -1,0 +1,36 @@
+{
+  "schema": "colony.architecture_lock.v1",
+  "repo": "colonytech/frac",
+  "lean_spec": {
+    "require_lean_first": true,
+    "toolchain": "leanprover/lean4:v4.35.0",
+    "root": "proofs/lean",
+    "required_files": [
+      "reverse_uno.lean"
+    ],
+    "required_theorems": [
+      "capped_impl_violates_full_domain",
+      "host_only_renderer_violates_faithfulness",
+      "fallback_runtime_violates_strip_ablation",
+      "involution_bijective",
+      "collapsing_distinguishable_states_violates_continuation"
+    ],
+    "allowed_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ]
+  },
+  "min_zero_import_wasm": 0,
+  "mandatory_native_symbols": [
+    "run_metal_pass_h_cavity_residency",
+    "run_bios_3stage_boot_pipeline",
+    "rv32_native_reset",
+    "rv32_native_settle_latches"
+  ],
+  "forbidden_patterns": [
+    "std::memcpy\\s*\\(\\s*\\[bufCfg\\s+contents\\]",
+    "CPU-PassH-Fallback",
+    "\\bforce(?:Js)?Fallback\\b"
+  ]
+}
