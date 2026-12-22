@@ -38,9 +38,13 @@
 make all
 ```
 
-### 2. Run Full Live End-to-End Verification (`receipts/FRAC-E2E-RECEIPT.json`)
+### 2. Run the full verification on your machine
 
-Executes all six bare-metal verification stages (Skilling 3D Hilbert / 64-bit Zeckendorf / `10^15` B sparse materialization / 8-tier Merkle fail-closed tamper checks, full-capacity 3-stage BIOS saturation of `46,071,808` particles on M1 plus native userland session `free`, `df`, `meminfo`, `0.5 PB` sector probe, in-session Llama-2, bare-metal POSIX binary execution, bare-metal Llama-2 mid-inference KV-cache speculative mutation & `0`-byte-delta uncompute, Apple Silicon Metal Pass H residency at `D = 128`, `3.015 x 10^10` particle reversible transitions/s, and `Akh` snapshot reload), writing measured hardware telemetry to `receipts/FRAC-E2E-RECEIPT.json`:
+`make verify` writes the measurements for your machine to [the verification record](receipts/FRAC-E2E-RECEIPT.json). It checks the address map, the three boot stages, a native Linux session, POSIX execution, Llama 2 inference and snapshot recovery.
+
+The published Linux x86_64 run reached 606,208 particles at boot. The CPU residency test ran 2,424,832 particles at depth 128 with OpenMP and AVX2. It measured 389,654,600 reversible particle transitions per second. The inference test reversed 128 speculative tokens and restored the KV cache byte for byte.
+
+On Apple M1, the separate Metal run reached 46,071,808 particles at boot and measured 3.015 × 10¹⁰ reversible particle transitions per second at depth 128.
 
 ```bash
 make verify
@@ -108,7 +112,7 @@ The mark is the order-1 three-dimensional Hilbert generator, the 3-bit reflected
 
 - **pulsar** (sovereign nested kinetic pod engine unifying hosted open-weight models and native innerface computation grounded in `aquarius 2.2.2` doi `10.5281/zenodo.25464866`, `v1.0.0`, doi `10.5281/zenodo.25465349`): `https://git.colony.technology/pulsar` · `https://github.com/aquariuslab/pulsar`
 - **softspace** (`draft-lmtlssss-softspace-05`, doi `10.5281/zenodo.25464671`): `https://git.colony.technology/softspace`
-- **pbit** (constant `237,600` b dyadic petabit manifold): `https://git.colony.technology/pbit`
+- [**pbit**](https://git.colony.technology/pbit) shares one 237,600-byte slab across `N` petabit banks.
 - **highwayman** (`draft-lmtlssss-highwayman-00`, `grp1` geometric round-point lateral line, doi `10.5281/zenodo.25464654`): `https://git.colony.technology/highwayman`
 - **liquidlight** (`draft-lmtlssss-liquidlight-01`, display-observer optical transport, doi `10.5281/zenodo.25464699`): `https://git.colony.technology/liquidlight`
 - **softshell** (outer language boundary membrane and `n3a = 0` shield, doi `10.5281/zenodo.25454108`): `https://git.colony.technology/softshell`
