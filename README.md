@@ -13,6 +13,8 @@
 
 ---
 
+save a cavity session, load it again and check that a reversible overlay returns to the saved state. the [linux x86_64 verification record](receipts/FRAC-E2E-RECEIPT.json) covers the upstream v2.2 boot, checkpoint recovery and inference runs. the [current quattro snapshot check](frac/quattro-snapshot-check.md) records both macos results.
+
 ## Architecture Overview
 
 1. **Elastic Bare-Metal `softspace` Cavity Fabric (`frac/src/frac_cavity.cpp`, `frac/src/frac_metal_cavity.mm`):**
