@@ -52,7 +52,7 @@ On Apple M1, the separate Metal run reached 46,071,808 particles at boot and mea
 make verify
 ```
 
-### 3. Run 3-Stage BIOS Saturation & Bare-Metal Softspace Session
+### 3. Run 3-Stage BIOS Saturation & bare-metal softspace session
 
 ```bash
 ./bin/frac boot --checkpoint-drill
@@ -65,7 +65,7 @@ make verify
 ./bin/frac llm --steps 48 --prompt "Softspace" --depth 32
 ```
 
-### 5. Create & Restore Zero-Drift Omarchy Softspace System Snapshots
+### 5. Create & Restore Zero-Drift omarchy softspace system snapshots
 
 ```bash
 ./bin/frac omarchy snapshot create pre-upgrade
@@ -110,7 +110,7 @@ The mark is the order-1 three-dimensional Hilbert generator, the 3-bit reflected
 - [System Snapshots](manual/48-system-snapshots.md)
 - [Security](manual/49-security.md)
 
-## Connected Softspace Stack
+## connected softspace stack
 
 - **pulsar** (sovereign nested kinetic pod engine unifying hosted open-weight models and native innerface computation grounded in `aquarius 2.2.2` doi `10.5281/zenodo.25464866`, `v1.0.0`, doi `10.5281/zenodo.25465349`): `https://git.colony.technology/pulsar` · `https://github.com/aquariuslab/pulsar`
 - **softspace** (`draft-lmtlssss-softspace-05`, doi `10.5281/zenodo.25464671`): `https://git.colony.technology/softspace`
