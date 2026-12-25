@@ -1,0 +1,6 @@
+{"glean": "0.8.0", "world": "frac_n4", "closed": true, "bytes": "sizeof(uint64_t) * (4) + sizeof(int32_t) * (32) + sizeof(uint32_t) * (1) + sizeof(uint32_t) * (1)",
+ "registers": [{"name": "b", "type": "uint64_t", "from": 0, "numbers": 18446744073709551616, "laid": ["4"]}, {"name": "q", "type": "int32_t", "from": -2147483648, "numbers": 4294967296, "laid": ["32"]}, {"name": "scale", "type": "uint32_t", "from": 0, "numbers": 4294967296, "laid": ["1"]}, {"name": "pad", "type": "uint32_t", "from": 0, "numbers": 4294967296, "laid": ["1"]}],
+ "lent": [],
+ "fns": [],
+ "laws": [{"name": "n4_pack_q32", "given": "frac_n4 *w", "rungs": 0, "borrows": 0, "strung": 0, "asks": []}],
+ "foreign": []}
