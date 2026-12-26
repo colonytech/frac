@@ -224,7 +224,7 @@ A virtual source (an `Audio/Source/Virtual`, such as EasyEffects' or a platform'
 
 Some files under `/etc/` (`.bashrc` in `/etc/skel`, `nsswitch.conf`,
 `security/faillock.conf`, `cups/cups-browsed.conf`, `plymouth/plymouthd.conf`)
-are owned by upstream Arch packages, so we can't install over them via pacman
+are owned by upstream Arch packages, so pacman cannot install over them
 without a file conflict. Instead their sources (under `etc/` in the repo;
 `.bashrc` from `default/bashrc`) ship at
 `/usr/share/omarchy/etc-overrides/` and the `omarchy-settings` `post_install`
@@ -437,7 +437,7 @@ return to the packaged default.
 | Goal | Touch |
 | --- | --- |
 | Default file at `~/.config/foo/` | `config/foo/` |
-| `/etc/` drop-in we own outright | `etc/` |
+| `/etc/` drop-in owned outright by omarchy | `etc/` |
 | `/etc/` file owned by an upstream package | `etc/` (see `etc/security/faillock.conf`), then add to `etc-overrides` in `omarchy-settings` PKGBUILD + scriptlet |
 | Package-owned system file (e.g. systemd user service in `/usr/lib`) | `default/`, then add the `install -Dm644` line in `omarchy-settings` PKGBUILD |
 | Per-user file that's static but lives outside `~/.config` | `default/`, then add `install -Dm644 ... $pkgdir/etc/skel/...` in `omarchy-settings` PKGBUILD |

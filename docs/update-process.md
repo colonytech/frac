@@ -225,8 +225,8 @@ Fallbacks:
   it picks the migrations up at its next login, or whenever that user runs
   `omarchy-migrate` or `omarchy update`.
 - Direct pacman updates do not run `omarchy-hook post-update` unless the user
-  explicitly runs that hook; without a package-update marker, the only pending
-  state we can derive is missing per-user migration markers.
+  explicitly runs that hook; without a package-update marker, the only derivable
+  pending state is missing per-user migration markers.
 
 ## Shell update indicator
 
@@ -340,8 +340,8 @@ scripts.
 1. **Pacman guard scope**
    - The guard detects direct pacman sysupgrade invocations and allows Omarchy
      commands that set `OMARCHY_UPDATE_PACMAN=1`.
-   - We may regret blocking some legitimate package-manager frontends or
-     maintenance flows. Keep an eye on what should be allowed versus redirected
+   - blocking some legitimate package-manager frontends or maintenance flows
+     may need later adjustment. monitor what should be allowed versus redirected
      to `omarchy update`.
 
 2. **Pacnew/pacsave handling is still missing**
